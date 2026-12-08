@@ -1,0 +1,6 @@
+{
+  "name": "CivicTrace",
+  "description": "Nigeria-focused civic technology platform for reporting community infrastructure issues, tracking authority responses, and viewing resolution evidence.",
+  "requestFramePermissions": ["geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
