@@ -59,12 +59,20 @@ function AuthLoading() {
 }
 
 export default function App() {
-  const { isAuthLoading } = useAppState();
-
   return (
     <ThemeProvider>
       <AppStateProvider>
-        <BrowserRouter>
+        <AppRoutes />
+      </AppStateProvider>
+    </ThemeProvider>
+  );
+}
+
+function AppRoutes() {
+  const { isAuthLoading } = useAppState();
+
+  return (
+    <BrowserRouter>
           <ScrollToTop />
           {/* While the session is being restored, show a neutral loading
               state so protected pages never flash before auth resolves. */}
@@ -276,7 +284,5 @@ export default function App() {
             </Routes>
           )}
         </BrowserRouter>
-      </AppStateProvider>
-    </ThemeProvider>
-  );
+      );
 }
