@@ -46,6 +46,16 @@ class Command(BaseCommand):
             email = os.environ.get("SUPERADMIN_EMAIL", "")
         email = (email or "").strip().lower()
         if not email:
+            if non_interactive:
+                self.stdout.write(
+                    self.style.WARNING(
+                        "SUPERADMIN_EMAIL not set. Skipping admin bootstrap. "
+                        "Set SUPERADMIN_EMAIL and SUPERADMIN_PASSWORD in your "
+                        "deployment environment, then run "
+                        "`python manage.py bootstrap_admin --non-interactive`."
+                    )
+                )
+                return
             raise CommandError(
                 "Email is required. Pass --email or set SUPERADMIN_EMAIL."
             )
@@ -65,10 +75,15 @@ class Command(BaseCommand):
         if non_interactive:
             password = os.environ.get("SUPERADMIN_PASSWORD", "")
             if not password:
-                raise CommandError(
-                    "SUPERADMIN_PASSWORD environment variable is required "
-                    "when --non-interactive is set."
+                self.stdout.write(
+                    self.style.WARNING(
+                        "SUPERADMIN_PASSWORD not set. Skipping admin bootstrap. "
+                        "Set SUPERADMIN_EMAIL and SUPERADMIN_PASSWORD in your "
+                        "deployment environment, then run "
+                        "`python manage.py bootstrap_admin --non-interactive`."
+                    )
                 )
+                return
         else:
             import getpass
 
