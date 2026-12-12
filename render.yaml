@@ -1,0 +1,38 @@
+services:
+  - type: web
+    name: civic-trace
+    plan: free
+    rootDir: backend
+    env: python
+    buildCommand: "pip install -r requirements.txt && python manage.py migrate --noinput && python manage.py bootstrap_admin --non-interactive && python manage.py collectstatic --noinput"
+    startCommand: "gunicorn config.wsgi --bind 0.0.0.0:$PORT --workers 3 --timeout 120 --access-logfile - --error-logfile -"
+    envVars:
+      - key: DJANGO_ENV
+        value: production
+      - key: DEBUG
+        value: "False"
+      - key: SECURE_PROXY_SSL_HEADER
+        value: HTTP_X_FORWARDED_PROTO,https
+      # Frontend (vercel.app) and backend (onrender.com) are cross-site,
+      # so auth/CSRF cookies must use SameSite=None (Secure comes from
+      # IS_PRODUCTION). Lax blocks cross-site cookie sending -> 403s.
+      - key: SESSION_COOKIE_SAMESITE
+        value: "None"
+      - key: CSRF_COOKIE_SAMESITE
+        value: "None"
+      # Secrets and per-deployment values are managed in the Render
+      # dashboard, never committed here.
+      - key: SECRET_KEY
+        sync: false
+      - key: DATABASE_URL
+        sync: false
+      - key: ALLOWED_HOSTS
+        sync: false
+      - key: CORS_ALLOWED_ORIGINS
+        sync: false
+      - key: CSRF_TRUSTED_ORIGINS
+        sync: false
+      - key: SUPERADMIN_EMAIL
+        sync: false
+      - key: SUPERADMIN_PASSWORD
+        sync: false

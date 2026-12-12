@@ -5,6 +5,7 @@ from datetime import timedelta
 from decouple import config
 from django.core.exceptions import ImproperlyConfigured
 from pathlib import Path
+from urllib.parse import parse_qsl, unquote, urlparse
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -95,28 +96,54 @@ WSGI_APPLICATION = "config.wsgi.application"
 # Database
 # https://docs.djangoproject.com/en/stable/ref/settings/#databases
 #
-# SQLite is the default for local development.
-# For PostgreSQL deployment, uncomment the DATABASE_URL block below and
-# install psycopg2-binary.
+# SQLite is the default for local development. Set DATABASE_URL
+# (postgres://user:password@host:port/dbname) in the environment for
+# PostgreSQL deployments (Render, etc.); requires psycopg[binary],
+# listed in requirements.txt. Parsed with the standard library only.
 
-DATABASES = {
-    "default": {
-        "ENGINE": "django.db.backends.sqlite3",
-        "NAME": BASE_DIR / "db.sqlite3",
+
+def _database_config_from_url(database_url):
+    parsed = urlparse(database_url)
+    scheme = parsed.scheme.lower()
+    if scheme in ("postgres", "postgresql"):
+        database = {
+            "ENGINE": "django.db.backends.postgresql",
+            "NAME": unquote(parsed.path.lstrip("/")),
+            "USER": unquote(parsed.username or ""),
+            "PASSWORD": unquote(parsed.password or ""),
+            "HOST": parsed.hostname or "",
+            "PORT": str(parsed.port or ""),
+            "CONN_MAX_AGE": 600,
+            "CONN_HEALTH_CHECKS": True,
+        }
+        options = dict(parse_qsl(parsed.query))
+        if options:
+            database["OPTIONS"] = options
+        return database
+    if scheme == "sqlite":
+        if parsed.netloc == ":memory:" or parsed.path in ("", "/:memory:"):
+            name = ":memory:"
+        elif database_url.startswith("sqlite:////"):
+            name = parsed.path
+        else:
+            name = parsed.path.lstrip("/")
+        return {"ENGINE": "django.db.backends.sqlite3", "NAME": name}
+    raise ImproperlyConfigured(
+        f"Unsupported DATABASE_URL scheme: {parsed.scheme!r}. "
+        "Expected postgres://, postgresql://, or sqlite://."
+    )
+
+
+_database_url = config("DATABASE_URL", default="")
+if _database_url:
+    DATABASES = {"default": _database_config_from_url(_database_url)}
+else:
+    DATABASES = {
+        "default": {
+            "ENGINE": "django.db.backends.sqlite3",
+            "NAME": BASE_DIR / "db.sqlite3",
+        }
     }
-}
-
-# PostgreSQL-ready configuration (future deployment).
-# To use PostgreSQL, set DATABASE_URL in .env and uncomment:
-#
-# import dj_database_url  # requires pip install dj-database-url
-#
-# DATABASES = {
-#     "default": dj_database_url.parse(
-#         config("DATABASE_URL", default="sqlite:///db.sqlite3"),
-#         conn_max_age=600,
-#     )
-# }
 
 # Password validation
 # https://docs.djangoproject.com/en/stable/ref/settings/#auth-password-validators
