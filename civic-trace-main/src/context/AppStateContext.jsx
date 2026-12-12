@@ -49,13 +49,13 @@ export function AppStateProvider({ children }) {
         setAuthError(null);
       });
     } catch (err) {
-      // Refresh failed (invalid/expired cookie, network error, etc.)
-      // Treat as logged out; do not show protected content.
+      // Refresh failed (no cookie / invalid / expired, network error, etc.)
+      // Treat as logged out; do not show protected content. A 401 here
+      // usually means there is no session to restore (first visit), not
+      // an expired one, so no banner is shown.
       setAccessToken(null);
       setCurrentUser(null);
-      setAuthError(
-        err.status === 401 ? 'Session expired. Please sign in again.' : null
-      );
+      setAuthError(null);
     } finally {
       setIsAuthLoading(false);
     }
@@ -66,29 +66,55 @@ export function AppStateProvider({ children }) {
   }, [initAuth]);
 
   const login = useCallback(
-    async (credentials, csrfToken) => {
-      const data = await authApi.login(credentials, csrfToken);
-      setAccessToken(data.access);
-      const user = await authApi.me(data.access);
-      setCurrentUser(user);
-      setAuthError(null);
-      return data;
+    async (credentials) => {
+      try {
+        const csrfToken = await getCsrfToken();
+        const data = await authApi.login(credentials, csrfToken);
+        setAccessToken(data.access);
+        const user = await authApi.me(data.access);
+        setCurrentUser(user);
+        setAuthError(null);
+        return { success: true, user, access: data.access };
+      } catch (err) {
+        setAccessToken(null);
+        setCurrentUser(null);
+        setAuthError(
+          err.status === 400 || err.status === 401
+            ? 'Invalid email or password.'
+            : 'Unable to sign in. Please try again.'
+        );
+        throw err;
+      }
     },
     []
   );
 
   const register = useCallback(
     async (credentials) => {
-      const data = await authApi.register(credentials);
-      return data;
+      try {
+        const data = await authApi.register({
+          email: credentials.email,
+          password: credentials.password,
+          password_confirm: credentials.confirmPassword,
+        });
+        setAuthError(null);
+        return { success: true, ...data };
+      } catch (err) {
+        const fieldError = err.data
+          ? Object.values(err.data).flat().find((value) => typeof value === 'string' && value)
+          : null;
+        setAuthError(fieldError || 'Unable to create account. Please try again.');
+        throw err;
+      }
     },
     []
   );
 
   const logout = useCallback(
-    async (csrfToken) => {
+    async () => {
       try {
         if (accessToken) {
+          const csrfToken = await getCsrfToken();
           await authApi.logout(accessToken, csrfToken);
         }
       } catch {
