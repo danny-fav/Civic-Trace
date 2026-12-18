@@ -584,13 +584,17 @@ export function AdminUsersPage() {
                             <p className="text-xs font-semibold text-[#64748B] dark:text-[#94A3B8] uppercase tracking-wider">
                               Audit history
                             </p>
-                            {auditHistory[userId]?.length === 0 ? (
+                            {!auditHistory[user.id] ? (
+                              <p className="text-xs text-[#64748B] dark:text-[#A6B4BF]">
+                                Loading audit history...
+                              </p>
+                            ) : auditHistory[user.id].length === 0 ? (
                               <p className="text-xs text-[#64748B] dark:text-[#A6B4BF]">
                                 No role or account-status changes recorded.
                               </p>
                             ) : (
                               <ul className="space-y-1">
-                                {auditHistory[userId].map((entry, idx) => (
+                                {auditHistory[user.id].map((entry, idx) => (
                                   <li key={idx} className="flex items-start gap-2 text-xs">
                                     <span className="text-[#64748B] dark:text-[#94A3B8]">
                                       {new Date(entry.changed_at).toLocaleDateString()}
