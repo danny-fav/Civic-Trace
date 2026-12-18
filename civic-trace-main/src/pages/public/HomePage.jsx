@@ -127,7 +127,8 @@ export function HomePage() {
                   Nigeria Public Infrastructure Registry
                 </p>
                 <h1 className="text-3xl sm:text-4xl lg:text-[42px] font-bold text-[#102A43] dark:text-[#F2F6F8] leading-[1.15] tracking-tight text-balance max-w-2xl">
-                  Your community. Your voice. Visible change.
+                  Your community. <span className="text-[#126A64] dark:text-[#76D2C7]">Your voice.</span>{' '}
+                  Visible change.
                 </h1>
                 <p className="text-base sm:text-lg text-[#263746] dark:text-[#A6B4BF] max-w-xl leading-relaxed">
                   Report roads, drainage, electricity, water, and public facility problems in your
@@ -296,7 +297,7 @@ export function HomePage() {
           ) : null}
         </div>
 
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
           <div className="bg-white dark:bg-[#192630] border border-[#E2E8F0] dark:border-[#30414D] rounded-lg p-5">
             <span className="text-xs font-medium text-[#64748B] dark:text-[#A6B4BF]">
               Public reports logged
@@ -311,22 +312,6 @@ export function HomePage() {
             </span>
             <p className="mt-2 text-2xl font-bold text-[#168C83] dark:text-[#35B8A9] tabular-nums tracking-tight">
               {stats.resolvedReports}
-            </p>
-          </div>
-          <div className="bg-white dark:bg-[#192630] border border-[#E2E8F0] dark:border-[#30414D] rounded-lg p-5">
-            <span className="text-xs font-medium text-[#64748B] dark:text-[#A6B4BF]">
-              Community endorsements
-            </span>
-            <p className="mt-2 text-2xl font-bold text-[#102A43] dark:text-[#F2F6F8] tabular-nums tracking-tight">
-              —
-            </p>
-          </div>
-          <div className="bg-white dark:bg-[#192630] border border-[#E2E8F0] dark:border-[#30414D] rounded-lg p-5">
-            <span className="text-xs font-medium text-[#64748B] dark:text-[#A6B4BF]">
-              Approved authorities
-            </span>
-            <p className="mt-2 text-2xl font-bold text-[#102A43] dark:text-[#F2F6F8] tabular-nums tracking-tight">
-              —
             </p>
           </div>
         </div>

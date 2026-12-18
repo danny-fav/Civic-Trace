@@ -13,6 +13,7 @@ import { SubmitReportPage } from './pages/public/SubmitReportPage.jsx';
 import { AboutPage } from './pages/public/AboutPage.jsx';
 import { LoginPage } from './pages/public/LoginPage.jsx';
 import { RegisterPage } from './pages/public/RegisterPage.jsx';
+import { AccountProfilePage } from './pages/public/AccountProfilePage.jsx';
 
 import { ResidentDashboardPage } from './pages/resident/ResidentDashboardPage.jsx';
 import { ResidentReportEditPage } from './pages/resident/ResidentReportEditPage.jsx';
@@ -151,6 +152,18 @@ function AppRoutes() {
                       <RegisterPage />
                     </PublicLayout>
                   </AuthRoute>
+                }
+              />
+              <Route
+                path="/profile"
+                element={
+                  <ProtectedRoute
+                    allowedRoles={[USER_ROLES.RESIDENT, USER_ROLES.AUTHORITY, USER_ROLES.ADMIN]}
+                  >
+                    <PublicLayout>
+                      <AccountProfilePage />
+                    </PublicLayout>
+                  </ProtectedRoute>
                 }
               />
 

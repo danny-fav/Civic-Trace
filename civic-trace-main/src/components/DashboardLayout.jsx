@@ -104,9 +104,7 @@ export function DashboardLayout({ roleScope, title, subtitle, children }) {
       <div>
         <div className="h-16 px-5 border-b border-[#E2E8F0] dark:border-[#30414D] flex items-center justify-between gap-2">
           <Link to="/" className="flex items-center gap-2.5 whitespace-nowrap">
-            <span className="w-7 h-7 rounded bg-[#102A43] dark:bg-[#35B8A9] text-white dark:text-[#101820] flex items-center justify-center font-bold text-xs">
-              CT
-            </span>
+            <img src="/civictrace-mark.svg" alt="" className="h-7 w-7 rounded-md" aria-hidden="true" />
             <span className="text-base font-bold tracking-tight text-[#102A43] dark:text-[#F2F6F8]">
               CivicTrace
             </span>

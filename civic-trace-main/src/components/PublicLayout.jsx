@@ -1,15 +1,19 @@
-import { useState } from 'react';
-import { Link, NavLink, useLocation } from 'react-router-dom';
-import { Menu, Moon, Sun, X } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { Link, NavLink, useLocation, useNavigate } from 'react-router-dom';
+import { ChevronDown, LogOut, Menu, Moon, Sun, UserRound, X } from 'lucide-react';
 import { useTheme } from '../context/ThemeContext.jsx';
 import { useAppState } from '../context/AppStateContext.jsx';
 import { USER_ROLES } from '../utils/civicConstants.js';
 
 export function PublicLayout({ children }) {
   const { theme, toggleTheme } = useTheme();
-  const { currentUser } = useAppState();
+  const { currentUser, logout } = useAppState();
   const [mobileOpen, setMobileOpen] = useState(false);
+  const [accountMenuOpen, setAccountMenuOpen] = useState(false);
+  const [isSigningOut, setIsSigningOut] = useState(false);
   const location = useLocation();
+  const navigate = useNavigate();
+  const accountMenuRef = useRef(null);
 
   const workspacePath =
     currentUser?.role === USER_ROLES.ADMIN
@@ -17,6 +21,40 @@ export function PublicLayout({ children }) {
       : currentUser?.role === USER_ROLES.AUTHORITY
       ? '/authority'
       : '/dashboard';
+  const displayName = currentUser?.name || currentUser?.email || 'Account';
+  const initials = displayName
+    .split(/\s+/)
+    .filter(Boolean)
+    .slice(0, 2)
+    .map((part) => part[0])
+    .join('')
+    .toUpperCase();
+
+  useEffect(() => {
+    const closeOnOutsideClick = (event) => {
+      if (!accountMenuRef.current?.contains(event.target)) {
+        setAccountMenuOpen(false);
+      }
+    };
+    const closeOnEscape = (event) => {
+      if (event.key === 'Escape') setAccountMenuOpen(false);
+    };
+
+    document.addEventListener('pointerdown', closeOnOutsideClick);
+    document.addEventListener('keydown', closeOnEscape);
+    return () => {
+      document.removeEventListener('pointerdown', closeOnOutsideClick);
+      document.removeEventListener('keydown', closeOnEscape);
+    };
+  }, []);
+
+  const handleSignOut = async () => {
+    setIsSigningOut(true);
+    setAccountMenuOpen(false);
+    setMobileOpen(false);
+    await logout();
+    navigate('/');
+  };
 
   const navLinkClass = ({ isActive }) =>
     `px-3 py-1.5 rounded text-sm font-medium whitespace-nowrap shrink-0 transition-colors ${
@@ -35,12 +73,7 @@ export function PublicLayout({ children }) {
             onClick={() => setMobileOpen(false)}
             className="flex items-center gap-2.5 whitespace-nowrap shrink-0"
           >
-            <span
-              className="w-7 h-7 rounded bg-[#102A43] dark:bg-[#35B8A9] text-white dark:text-[#101820] flex items-center justify-center font-bold text-sm tracking-tight"
-              aria-hidden="true"
-            >
-              CT
-            </span>
+            <img src="/civictrace-mark.svg" alt="" className="h-7 w-7 rounded-md" aria-hidden="true" />
             <span className="text-lg font-bold tracking-tight text-[#102A43] dark:text-[#F2F6F8]">
               CivicTrace
             </span>
@@ -89,6 +122,74 @@ export function PublicLayout({ children }) {
             >
               Report an issue
             </Link>
+
+            {currentUser && (
+              <div className="relative" ref={accountMenuRef}>
+                <button
+                  type="button"
+                  onClick={() => setAccountMenuOpen((open) => !open)}
+                  aria-label={accountMenuOpen ? 'Close account menu' : 'Open account menu'}
+                  aria-expanded={accountMenuOpen}
+                  aria-controls="account-menu"
+                  className="inline-flex items-center gap-2 rounded-md border border-[#E2E8F0] dark:border-[#30414D] bg-white dark:bg-[#192630] px-2 py-1.5 text-sm font-medium text-[#102A43] dark:text-[#F2F6F8] transition-colors hover:bg-[#F5F7F8] dark:hover:bg-[#101820]"
+                >
+                  <span className="flex h-7 w-7 items-center justify-center rounded-full bg-[#E8F1F1] text-xs font-semibold text-[#126A64] dark:bg-[#24433F] dark:text-[#76D2C7]">
+                    {initials}
+                  </span>
+                  <span className="hidden lg:block max-w-28 truncate">{displayName}</span>
+                  <ChevronDown
+                    className="hidden sm:block h-3.5 w-3.5 text-[#64748B] dark:text-[#A6B4BF]"
+                    aria-hidden="true"
+                  />
+                </button>
+
+                {accountMenuOpen && (
+                  <div
+                    id="account-menu"
+                    aria-label="Account options"
+                    className="absolute right-0 top-full z-50 mt-2 w-64 overflow-hidden rounded-lg border border-[#E2E8F0] bg-white shadow-lg dark:border-[#30414D] dark:bg-[#192630]"
+                  >
+                    <div className="border-b border-[#E2E8F0] px-4 py-3 dark:border-[#30414D]">
+                      <p className="truncate text-sm font-semibold text-[#102A43] dark:text-[#F2F6F8]">
+                        {displayName}
+                      </p>
+                      <p className="mt-0.5 truncate text-xs text-[#64748B] dark:text-[#A6B4BF]">
+                        {currentUser.email}
+                      </p>
+                    </div>
+                    <div className="p-1.5">
+                      <Link
+                        to="/profile"
+                        onClick={() => setAccountMenuOpen(false)}
+                        className="flex items-center gap-2.5 rounded-md px-3 py-2.5 text-sm text-[#263746] transition-colors hover:bg-[#F5F7F8] dark:text-[#D4DEE5] dark:hover:bg-[#101820]"
+                      >
+                        <UserRound className="h-4 w-4 text-[#64748B] dark:text-[#A6B4BF]" aria-hidden="true" />
+                        Edit profile
+                      </Link>
+                      <Link
+                        to={workspacePath}
+                        onClick={() => setAccountMenuOpen(false)}
+                        className="flex items-center gap-2.5 rounded-md px-3 py-2.5 text-sm text-[#263746] transition-colors hover:bg-[#F5F7F8] dark:text-[#D4DEE5] dark:hover:bg-[#101820]"
+                      >
+                        <img src="/civictrace-mark.svg" alt="" className="h-4 w-4 rounded-sm" aria-hidden="true" />
+                        Open workspace
+                      </Link>
+                    </div>
+                    <div className="border-t border-[#E2E8F0] p-1.5 dark:border-[#30414D]">
+                      <button
+                        type="button"
+                        onClick={handleSignOut}
+                        disabled={isSigningOut}
+                        className="flex w-full items-center gap-2.5 rounded-md px-3 py-2.5 text-left text-sm text-red-700 transition-colors hover:bg-red-50 disabled:opacity-60 dark:text-red-300 dark:hover:bg-red-950/30"
+                      >
+                        <LogOut className="h-4 w-4" aria-hidden="true" />
+                        {isSigningOut ? 'Signing out…' : 'Sign out'}
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
 
             <button
               type="button"
@@ -167,9 +268,7 @@ export function PublicLayout({ children }) {
           <div className="grid grid-cols-1 md:grid-cols-4 gap-8 pb-8 border-b border-[#E2E8F0] dark:border-[#30414D]">
             <div className="space-y-2.5">
               <div className="flex items-center gap-2">
-                <span className="w-6 h-6 rounded bg-[#102A43] dark:bg-[#35B8A9] text-white dark:text-[#101820] flex items-center justify-center font-bold text-xs">
-                  CT
-                </span>
+                <img src="/civictrace-mark.svg" alt="" className="h-6 w-6 rounded-md" aria-hidden="true" />
                 <span className="text-base font-bold text-[#102A43] dark:text-[#F2F6F8]">
                   CivicTrace
                 </span>
