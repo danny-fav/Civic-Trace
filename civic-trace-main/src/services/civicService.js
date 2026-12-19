@@ -242,6 +242,36 @@ export const authApi = {
       body: JSON.stringify(updates),
       authToken,
     }),
+
+  /**
+   * Request a password reset email. Always resolves with a generic
+   * message so account existence is never revealed.
+   */
+  requestPasswordReset: (email) =>
+    request('/auth/password-reset/', {
+      method: 'POST',
+      body: JSON.stringify({ email }),
+    }),
+
+  /**
+   * Complete a password reset using a single-use, expiring email token.
+   */
+  confirmPasswordReset: (payload) =>
+    request('/auth/password-reset/confirm/', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  /**
+   * Change the authenticated user's password after verifying the current
+   * one. Requires valid access token. Other refresh tokens are revoked.
+   */
+  changePassword: (payload, authToken) =>
+    request('/auth/change-password/', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+      authToken,
+    }),
 };
 
 /* ---------------------------------------------------------------- */
@@ -255,6 +285,24 @@ export const reportsApi = {
     return request(path, { method: 'GET', authToken });
   },
 
+  /**
+   * Lightweight public map markers: only visible reports with complete
+   * coordinates. Supports the same filters as list plus bbox and limit.
+   * GET /api/v1/reports/map/
+   */
+  mapMarkers: (params = {}, authToken = null) => {
+    const query = new URLSearchParams(params).toString();
+    const path = query ? `/reports/map/?${query}` : '/reports/map/';
+    return request(path, { method: 'GET', authToken });
+  },
+
+  /**
+   * Live State/LGA filter facets with visible report counts.
+   * GET /api/v1/reports/locations/
+   */
+  locations: (authToken = null) =>
+    request('/reports/locations/', { method: 'GET', authToken }),
+
   get: (reportId, authToken = null) =>
     request(`/reports/${reportId}/`, { method: 'GET', authToken }),
 
@@ -265,7 +313,7 @@ export const reportsApi = {
     request(`/reports/${reportId}/photos/`, {
       method: 'POST',
       body: formData,
-      contentType: undefined, // Let the browser set multipart boundary
+      contentType: null, // Let the browser set multipart boundary
       authToken,
     }),
 
@@ -328,18 +376,13 @@ export const reportsApi = {
  * All endpoints require the platform administrator role
  * (IsPlatformAdmin). The backend enforces authorization authoritatively;
  * the frontend simply requests admin-scoped data and actions.
- *
- * NOTE: PATCH /api/v1/admin/reports/<id>/assignment/ exists on the
- * backend, but there is no organization-list endpoint to populate a
- * trustworthy organization selector. Assignment UI is therefore deferred
- * until a backend organization source is available.
  */
 export const adminReportsApi = {
   /**
    * List reports for admin moderation.
    * GET /api/v1/reports/ — supports category, status, state, lga, search,
-   * ordering, and page query params. Returns the standard paginated
-   * envelope using ReportListSerializer fields.
+   * ordering, page, and include_hidden params. Returns the standard
+   * paginated envelope using ReportListSerializer fields.
    */
   list: (params = {}, authToken = null) => {
     const query = new URLSearchParams(params).toString();
@@ -349,11 +392,15 @@ export const adminReportsApi = {
 
   /**
    * List report flags for admin moderation.
-   * GET /api/v1/admin/reports/flags/ — paginated. Each result contains
-   * { id, reference, reason, created_at }; no flagger or reporter PII.
+   * GET /api/v1/admin/reports/flags/ — paginated, optional status filter
+   * ("pending" | "resolved" | "dismissed"). Each result contains
+   * moderation metadata and report state; no flagger or reporter PII.
    */
-  flags: (authToken = null, page = 1) => {
-    const query = page > 1 ? `?page=${page}` : '';
+  flags: (authToken = null, page = 1, status = '') => {
+    const params = new URLSearchParams();
+    if (page > 1) params.set('page', String(page));
+    if (status) params.set('status', status);
+    const query = params.toString() ? `?${params.toString()}` : '';
     return request(`/admin/reports/flags/${query}`, {
       method: 'GET',
       authToken,
@@ -372,6 +419,56 @@ export const adminReportsApi = {
       body: JSON.stringify(updates),
       authToken,
     }),
+
+  /**
+   * Assign, reassign, or unassign a report to an organization.
+   * PATCH /api/v1/admin/reports/<id>/assignment/ — body { organization }.
+   * Pass null to unassign.
+   */
+  assign: (reportId, organizationId, authToken = null) =>
+    request(`/admin/reports/${reportId}/assignment/`, {
+      method: 'PATCH',
+      body: JSON.stringify({ organization: organizationId }),
+      authToken,
+    }),
+
+  /**
+   * Resolve or dismiss a report flag.
+   * PATCH /api/v1/admin/reports/flags/<id>/ — body
+   * { status: "resolved" | "dismissed", note?, hide_report? }.
+   * Returns the updated flag representation.
+   */
+  decideFlag: (flagId, decision, authToken = null) =>
+    request(`/admin/reports/flags/${flagId}/`, {
+      method: 'PATCH',
+      body: JSON.stringify(decision),
+      authToken,
+    }),
+
+  /**
+   * Hide or restore a report from public/authority feeds.
+   * PATCH /api/v1/admin/reports/<id>/visibility/ — body
+   * { is_hidden: boolean, note? }. Returns the updated report detail.
+   */
+  setVisibility: (reportId, visibility, authToken = null) =>
+    request(`/admin/reports/${reportId}/visibility/`, {
+      method: 'PATCH',
+      body: JSON.stringify(visibility),
+      authToken,
+    }),
+
+  /**
+   * Paginated moderation audit history.
+   * GET /api/v1/admin/reports/moderation-history/ — supports report_id,
+   * flag_id, and page query params.
+   */
+  moderationHistory: (params = {}, authToken = null) => {
+    const query = new URLSearchParams(params).toString();
+    const path = query
+      ? `/admin/reports/moderation-history/?${query}`
+      : '/admin/reports/moderation-history/';
+    return request(path, { method: 'GET', authToken });
+  },
 };
 
 /* ---------------------------------------------------------------- */
@@ -453,6 +550,17 @@ export const adminUsersApi = {
       method: 'GET',
       authToken,
     }),
+
+  /**
+   * Assign or unassign a user's organization (authority staff only for
+   * assignment; null clears). PATCH /api/v1/admin/users/<id>/organization/.
+   */
+  assignOrganization: (userId, organizationId, authToken = null) =>
+    request(`/admin/users/${userId}/organization/`, {
+      method: 'PATCH',
+      body: JSON.stringify({ organization: organizationId }),
+      authToken,
+    }),
 };
 
 /* ---------------------------------------------------------------- */
@@ -511,10 +619,66 @@ export const organizationsApi = {
    * Only pending organizations can be decided; decided status is final.
    * Returns the updated organization representation.
    */
-  updateApproval: (orgId, approvalStatus, authToken = null) =>
+  updateApproval: (orgId, approvalStatus, authToken = null, note = '') =>
     request(`/admin/organizations/${orgId}/approval/`, {
       method: 'PATCH',
-      body: JSON.stringify({ approval_status: approvalStatus }),
+      body: JSON.stringify(
+        note ? { approval_status: approvalStatus, note } : { approval_status: approvalStatus }
+      ),
+      authToken,
+    }),
+};
+
+/* ---------------------------------------------------------------- */
+/*  Organization onboarding / claims                                 */
+/* ---------------------------------------------------------------- */
+export const onboardingApi = {
+  /**
+   * Public list of approved organizations safe for claim selection.
+   * GET /api/v1/organizations/approved/
+   */
+  approvedOrganizations: () =>
+    request('/organizations/approved/', { method: 'GET' }),
+
+  /**
+   * Submit a new-organization onboarding request or a claim to join an
+   * existing approved organization. POST /api/v1/organizations/onboarding/
+   */
+  submit: (payload, authToken) =>
+    request('/organizations/onboarding/', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+      authToken,
+    }),
+
+  /**
+   * Get the authenticated user's own onboarding requests and claims.
+   * GET /api/v1/organizations/onboarding/mine/
+   */
+  mine: (authToken) =>
+    request('/organizations/onboarding/mine/', {
+      method: 'GET',
+      authToken,
+    }),
+
+  /**
+   * List organization claim requests for platform administrators.
+   * GET /api/v1/admin/organization-claims/
+   */
+  listClaims: (params = {}, authToken = null) => {
+    const query = new URLSearchParams(params).toString();
+    const path = query ? `/admin/organization-claims/?${query}` : '/admin/organization-claims/';
+    return request(path, { method: 'GET', authToken });
+  },
+
+  /**
+   * Approve or reject an organization claim request.
+   * PATCH /api/v1/admin/organization-claims/<id>/
+   */
+  decideClaim: (claimId, payload, authToken) =>
+    request(`/admin/organization-claims/${claimId}/`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
       authToken,
     }),
 };
@@ -610,6 +774,78 @@ export const authorityReportsApi = {
       body: JSON.stringify(payload),
       authToken,
     }),
+
+  /**
+   * Fetch the authority user's organization details.
+   * GET /authority/organization/ — name, state, sectors, contact info.
+   */
+  getOrganization: (authToken = null) =>
+    request('/authority/organization/', {
+      method: 'GET',
+      authToken,
+    }),
+
+  /**
+   * Upload resolution evidence for an assigned report that is Resolved.
+   * POST /authority/reports/<id>/resolution-evidence/ (multipart:
+   * image, optional caption).
+   */
+  uploadResolutionEvidence: (reportId, formData, authToken = null) =>
+    request(`/authority/reports/${reportId}/resolution-evidence/`, {
+      method: 'POST',
+      body: formData,
+      contentType: null, // Let the browser set multipart boundary
+      authToken,
+    }),
+};
+
+/* ---------------------------------------------------------------- */
+/*  Notifications                                                   */
+/* ---------------------------------------------------------------- */
+
+/**
+ * In-app notifications for the authenticated user.
+ *
+ * Every endpoint is strictly scoped server-side to request.user; the
+ * frontend never sends a user id. The list endpoint returns the standard
+ * pagination envelope plus `unread_count`.
+ */
+export const notificationsApi = {
+  /**
+   * List notifications (paginated, newest first).
+   * Supports { page, unread: 1 } query params.
+   */
+  list: (params = {}, authToken = null) => {
+    const query = new URLSearchParams(params).toString();
+    const path = query ? `/notifications/?${query}` : '/notifications/';
+    return request(path, { method: 'GET', authToken });
+  },
+
+  /**
+   * Get the unread notification count. Returns { unread_count }.
+   */
+  unreadCount: (authToken = null) =>
+    request('/notifications/unread-count/', { method: 'GET', authToken }),
+
+  /**
+   * Mark one notification as read (idempotent).
+   * Returns { notification, unread_count }.
+   */
+  markRead: (notificationId, authToken = null) =>
+    request(`/notifications/${notificationId}/read/`, {
+      method: 'POST',
+      authToken,
+    }),
+
+  /**
+   * Mark all of the authenticated user's unread notifications as read.
+   * Returns { updated, unread_count }.
+   */
+  markAllRead: (authToken = null) =>
+    request('/notifications/read-all/', {
+      method: 'POST',
+      authToken,
+    }),
 };
 
 /* ---------------------------------------------------------------- */
@@ -617,9 +853,140 @@ export const authorityReportsApi = {
 /* ---------------------------------------------------------------- */
 
 export const categoriesApi = {
-  list: (authToken = null) =>
-    request('/categories/', { method: 'GET', authToken }),
+  /**
+   * List categories. Publicly returns active categories only. Pass
+   * `{ includeInactive: true }` as an authenticated admin to also receive
+   * inactive categories for management.
+   */
+  list: (authToken = null, options = {}) => {
+    const query = options.includeInactive ? '?include_inactive=1' : '';
+    return request(`/categories/${query}`, { method: 'GET', authToken });
+  },
 
   create: (categoryData, authToken = null) =>
     request('/categories/', { method: 'POST', body: JSON.stringify(categoryData), authToken }),
+
+  /**
+   * Edit a category (platform admin only).
+   * PATCH /api/v1/categories/<id>/ — accepts any subset of name,
+   * description, sla_hours, lead_agency, and is_active.
+   */
+  update: (categoryId, updates, authToken = null) =>
+    request(`/categories/${categoryId}/`, {
+      method: 'PATCH',
+      body: JSON.stringify(updates),
+      authToken,
+    }),
+};
+
+
+/* ---------------------------------------------------------------- */
+/*  Analytics & CSV export (Phase 7)                                */
+/* ---------------------------------------------------------------- */
+
+function parseCsvFilename(headerValue, fallback) {
+  if (typeof headerValue !== 'string') return fallback;
+  const encoded = /filename\*\s*=\s*UTF-8''([^;]+)/i.exec(headerValue);
+  if (encoded && encoded[1]) {
+    try {
+      return decodeURIComponent(encoded[1].trim().replace(/^"|"$/g, ''));
+    } catch {
+      // fall through
+    }
+  }
+  const plain = /filename\s*=\s*"?([^";]+)"?/i.exec(headerValue);
+  if (plain && plain[1]) {
+    return plain[1].trim().replace(/[\\/:*?"<>|]/g, '_') || fallback;
+  }
+  return fallback;
+}
+
+async function downloadAnalyticsCsv(path, authToken, fallbackName) {
+  const response = await fetch(buildDjangoEndpoint(path), {
+    method: 'GET',
+    credentials: 'include',
+    headers: createHeaders(null, authToken),
+  });
+
+  if (!response.ok) {
+    let detail = '';
+    try {
+      const text = await response.text();
+      const parsed = text ? JSON.parse(text) : null;
+      detail = parsed?.detail || '';
+    } catch {
+      // non-JSON error body
+    }
+    const error = new Error(detail || `CSV export failed with status ${response.status}`);
+    error.status = response.status;
+    throw error;
+  }
+
+  const blob = await response.blob();
+  const filename = parseCsvFilename(
+    response.headers?.get?.('Content-Disposition'),
+    fallbackName
+  );
+
+  if (
+    typeof document !== 'undefined' &&
+    typeof URL !== 'undefined' &&
+    typeof URL.createObjectURL === 'function'
+  ) {
+    const objectUrl = URL.createObjectURL(blob);
+    const anchor = document.createElement('a');
+    anchor.href = objectUrl;
+    anchor.download = filename;
+    anchor.style.display = 'none';
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+    if (typeof URL.revokeObjectURL === 'function') {
+      setTimeout(() => URL.revokeObjectURL(objectUrl), 0);
+    }
+  }
+
+  return { filename, size: typeof blob.size === 'number' ? blob.size : 0 };
+}
+
+function buildAnalyticsPath(path, params) {
+  const query = new URLSearchParams();
+  if (params && typeof params === 'object') {
+    Object.entries(params).forEach(([key, value]) => {
+      if (value !== undefined && value !== null && value !== '') {
+        query.set(key, String(value));
+      }
+    });
+  }
+  const qs = query.toString();
+  return qs ? `${path}?${qs}` : path;
+}
+
+/**
+ * Dashboard analytics APIs.
+ * Admin scope aggregates every report; authority scope is restricted
+ * server-side to the signed-in user's organization.
+ */
+export const analyticsApi = {
+  adminOverview: (params = {}, authToken = null) =>
+    request(buildAnalyticsPath('/admin/analytics/', params), {
+      method: 'GET',
+      authToken,
+    }),
+
+  adminExportCsv: (authToken = null) =>
+    downloadAnalyticsCsv('/admin/analytics/export/', authToken, 'civictrace-reports.csv'),
+
+  authorityOverview: (params = {}, authToken = null) =>
+    request(buildAnalyticsPath('/authority/analytics/', params), {
+      method: 'GET',
+      authToken,
+    }),
+
+  authorityExportCsv: (authToken = null) =>
+    downloadAnalyticsCsv(
+      '/authority/analytics/export/',
+      authToken,
+      'civictrace-organization-reports.csv'
+    ),
 };

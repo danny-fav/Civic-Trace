@@ -1,0 +1,90 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  frontend:
+    name: Frontend (lint, test, build)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: civic-trace-main
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: civic-trace-main/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Syntax check
+        run: npm run lint
+
+      - name: Unit tests
+        run: npm test
+
+      - name: Production build
+        run: npm run build
+
+  backend:
+    name: Backend (Django tests)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    env:
+      DEBUG: "True"
+      SECRET_KEY: "ci-test-secret-key"
+      ALLOWED_HOSTS: "localhost,127.0.0.1,testserver"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run Django tests
+        run: python manage.py test --verbosity=2
+
+      - name: Check migrations are committed
+        run: python manage.py makemigrations --check --dry-run
+
+      - name: Production deployment check
+        env:
+          DJANGO_ENV: production
+          DEBUG: "False"
+          SECRET_KEY: "ci-only-9f2b7c1e4a6d8f0b3c5e7a9d1f2b4c6e8a0d2f4b6c8e0a2d4f6b8c0e99xyz"
+          ALLOWED_HOSTS: "api.example.test"
+          DATABASE_URL: "postgres://ci:ci@db.example.test:5432/civictrace?sslmode=require"
+          REDIS_URL: "redis://cache.example.test:6379/1"
+          EMAIL_BACKEND: "django.core.mail.backends.smtp.EmailBackend"
+          SERVE_MEDIA_FILES: "True"
+          SECURE_SSL_REDIRECT: "True"
+          SECURE_HSTS_SECONDS: "31536000"
+          SECURE_HSTS_INCLUDE_SUBDOMAINS: "True"
+          SECURE_HSTS_PRELOAD: "True"
+          SECURE_PROXY_SSL_HEADER: "HTTP_X_FORWARDED_PROTO,https"
+        run: python manage.py check --deploy --fail-level WARNING
+
+  compose:
+    name: Docker Compose config
+    runs-on: ubuntu-latest
+    env:
+      SECRET_KEY: "ci-compose-placeholder-secret-key"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate Compose file
+        run: docker compose config -q

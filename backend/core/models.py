@@ -9,6 +9,7 @@ from django.db import models
 from django.db.models.functions import Lower
 from django.db.models.signals import post_save, pre_save
 from django.dispatch import receiver
+from django.utils import timezone
 
 
 class UserManager(UserManager):
@@ -128,6 +129,24 @@ class Organization(models.Model):
     contact_email = models.EmailField(blank=True)
     contact_phone = models.CharField(max_length=30, blank=True)
     headquarters = models.CharField(max_length=255, blank=True)
+    submitted_by = models.ForeignKey(
+        User,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="organization_onboarding_requests",
+        help_text="User who requested onboarding for this organization, if any.",
+    )
+    reviewed_by = models.ForeignKey(
+        User,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="reviewed_organizations",
+        help_text="Platform administrator who approved or rejected the organization.",
+    )
+    reviewed_at = models.DateTimeField(null=True, blank=True)
+    review_note = models.CharField(max_length=500, blank=True, default="")
     submitted_at = models.DateTimeField(auto_now_add=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
@@ -137,6 +156,98 @@ class Organization(models.Model):
 
     def __str__(self):
         return self.name
+
+
+class OrganizationClaimRequest(models.Model):
+    """Request from a user to join an approved organization as authority staff."""
+
+    STATUS_PENDING = "pending"
+    STATUS_APPROVED = "approved"
+    STATUS_REJECTED = "rejected"
+    STATUS_CHOICES = [
+        (STATUS_PENDING, "Pending"),
+        (STATUS_APPROVED, "Approved"),
+        (STATUS_REJECTED, "Rejected"),
+    ]
+
+    user = models.ForeignKey(
+        User,
+        on_delete=models.CASCADE,
+        related_name="organization_claims",
+    )
+    organization = models.ForeignKey(
+        Organization,
+        on_delete=models.CASCADE,
+        related_name="claim_requests",
+    )
+    message = models.TextField(blank=True, default="")
+    status = models.CharField(
+        max_length=20,
+        choices=STATUS_CHOICES,
+        default=STATUS_PENDING,
+    )
+    submitted_at = models.DateTimeField(auto_now_add=True)
+    reviewed_by = models.ForeignKey(
+        User,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="reviewed_organization_claims",
+    )
+    reviewed_at = models.DateTimeField(null=True, blank=True)
+    decision_note = models.CharField(max_length=500, blank=True, default="")
+
+    class Meta:
+        ordering = ["-submitted_at"]
+        indexes = [
+            models.Index(fields=["status", "-submitted_at"]),
+            models.Index(fields=["user", "-submitted_at"]),
+            models.Index(fields=["organization", "-submitted_at"]),
+        ]
+
+    def __str__(self):
+        return (
+            f"{self.user.email} -> {self.organization.name} "
+            f"({self.status})"
+        )
+
+
+class PasswordResetToken(models.Model):
+    """Single-use, expiring password-reset token stored as a SHA-256 hash.
+
+    The raw token is only ever sent by email; the database stores a hash
+    so a database leak cannot be used to reset passwords.
+    """
+
+    user = models.ForeignKey(
+        User,
+        on_delete=models.CASCADE,
+        related_name="password_reset_tokens",
+    )
+    token_hash = models.CharField(max_length=64, unique=True, db_index=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    expires_at = models.DateTimeField()
+    used_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        indexes = [
+            models.Index(fields=["user", "-created_at"]),
+        ]
+
+    @property
+    def is_expired(self):
+        return timezone.now() >= self.expires_at
+
+    @property
+    def is_used(self):
+        return self.used_at is not None
+
+    def is_valid(self):
+        return not self.is_used and not self.is_expired
+
+    def __str__(self):
+        return f"Password reset for {self.user_id} (used={self.is_used})"
 
 
 class Category(models.Model):
@@ -247,6 +358,17 @@ class Report(models.Model):
         blank=True,
         related_name="assigned_reports",
     )
+    # Moderation visibility: hidden reports are excluded from public and
+    # authority feeds while remaining accessible to platform admins.
+    is_hidden = models.BooleanField(default=False)
+    hidden_at = models.DateTimeField(null=True, blank=True)
+    hidden_by = models.ForeignKey(
+        User,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="hidden_reports",
+    )
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -274,6 +396,36 @@ class ReportPhoto(models.Model):
 
     def __str__(self):
         return f"Photo for {self.report.reference}"
+
+
+class ReportResolutionPhoto(models.Model):
+    """Resolution evidence photo uploaded by authority staff.
+
+    Attached to a report once it has been marked Resolved, and rendered
+    publicly as proof of the completed fix.
+    """
+
+    report = models.ForeignKey(
+        Report,
+        on_delete=models.CASCADE,
+        related_name="resolution_photos",
+    )
+    image = models.ImageField(upload_to="resolution_photos/%Y/%m/%d/")
+    caption = models.CharField(max_length=255, blank=True)
+    uploaded_by = models.ForeignKey(
+        User,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="uploaded_resolution_photos",
+    )
+    uploaded_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-uploaded_at"]
+
+    def __str__(self):
+        return f"Resolution evidence for {self.report.reference}"
 
 
 class ReportStatusHistory(models.Model):
@@ -384,6 +536,118 @@ class UserRoleHistory(models.Model):
         return f"{self.user.email}: {self.previous_role} -> {self.new_role}"
 
 
+class UserOrganizationHistory(models.Model):
+    """Audit trail for staff-to-organization assignment changes.
+
+    Records both the organization IDs (nullable for unassigned) and name
+    snapshots so history remains readable if an organization is removed.
+    """
+
+    user = models.ForeignKey(
+        User,
+        on_delete=models.CASCADE,
+        related_name="organization_history",
+    )
+    previous_organization = models.ForeignKey(
+        Organization,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="+",
+    )
+    new_organization = models.ForeignKey(
+        Organization,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="+",
+    )
+    previous_organization_name = models.CharField(max_length=255, blank=True, default="")
+    new_organization_name = models.CharField(max_length=255, blank=True, default="")
+    changed_by = models.ForeignKey(
+        User,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="user_organization_changes",
+    )
+    changed_at = models.DateTimeField(auto_now_add=True)
+    reason = models.CharField(max_length=255, blank=True, default="")
+
+    class Meta:
+        ordering = ["-changed_at"]
+        indexes = [
+            models.Index(fields=["user", "-changed_at"]),
+            models.Index(fields=["changed_at"]),
+        ]
+
+    def __str__(self):
+        return (
+            f"{self.user.email}: "
+            f"{self.previous_organization_name or 'None'} -> "
+            f"{self.new_organization_name or 'None'}"
+        )
+
+
+def assign_user_organization(user, organization, changed_by=None, reason=""):
+    """Assign or unassign a user's organization atomically with audit history.
+
+    - Any user may be unassigned (organization=None).
+    - Only authority staff may be assigned to an organization, and only an
+      approved organization can receive staff.
+    - No-op if the user is already assigned to the same organization.
+    - Records a UserOrganizationHistory row on every change.
+
+    Raises ValueError for validation failures so callers can map to HTTP
+    responses. Orders of role/organization changes are caller-controlled.
+    """
+    from django.db import transaction
+
+    with transaction.atomic():
+        target = (
+            User.objects.select_for_update()
+            .select_related("organization")
+            .get(pk=user.pk)
+        )
+
+        if organization is not None:
+            try:
+                org = Organization.objects.get(pk=organization.pk)
+            except Organization.DoesNotExist:
+                raise ValueError("Organization not found.")
+            if target.role != User.ROLE_AUTHORITY:
+                raise ValueError(
+                    "Only authority staff can be assigned to an organization."
+                )
+            if org.approval_status != "approved":
+                raise ValueError(
+                    "Organization must be approved before staff can be assigned."
+                )
+            organization = org
+
+        previous = target.organization
+        previous_id = previous.id if previous else None
+        new_id = organization.id if organization else None
+        if previous_id == new_id:
+            return target
+
+        previous_name = previous.name if previous else ""
+        new_name = organization.name if organization else ""
+        target.organization = organization
+        target.save(update_fields=["organization", "updated_at"])
+
+        UserOrganizationHistory.objects.create(
+            user=target,
+            previous_organization=previous,
+            new_organization=organization,
+            previous_organization_name=previous_name,
+            new_organization_name=new_name,
+            changed_by=changed_by,
+            reason=reason or "",
+        )
+    return target
+
+
 class ReportComment(models.Model):
     """Comment on a report by an authenticated user.
 
@@ -462,6 +726,17 @@ REPORT_FLAG_REASON_CHOICES = [
 ]
 
 
+REPORT_FLAG_STATUS_PENDING = "pending"
+REPORT_FLAG_STATUS_RESOLVED = "resolved"
+REPORT_FLAG_STATUS_DISMISSED = "dismissed"
+
+REPORT_FLAG_STATUS_CHOICES = [
+    (REPORT_FLAG_STATUS_PENDING, "Pending"),
+    (REPORT_FLAG_STATUS_RESOLVED, "Resolved"),
+    (REPORT_FLAG_STATUS_DISMISSED, "Dismissed"),
+]
+
+
 class ReportFlag(models.Model):
     """A single user's flag of a report for moderation.
 
@@ -469,6 +744,10 @@ class ReportFlag(models.Model):
     constraint, so repeated submissions by the same user are idempotent.
     Flag records and moderation state are never exposed through public or
     authority report serializers.
+
+    Moderation decisions are tracked on the flag itself: pending flags may
+    be resolved or dismissed by a platform administrator, recording the
+    deciding administrator and timestamp as audit metadata.
     """
 
     report = models.ForeignKey(
@@ -482,6 +761,20 @@ class ReportFlag(models.Model):
         related_name="flags",
     )
     reason = models.CharField(max_length=20, choices=REPORT_FLAG_REASON_CHOICES)
+    status = models.CharField(
+        max_length=20,
+        choices=REPORT_FLAG_STATUS_CHOICES,
+        default=REPORT_FLAG_STATUS_PENDING,
+    )
+    resolution_note = models.CharField(max_length=255, blank=True, default="")
+    resolved_at = models.DateTimeField(null=True, blank=True)
+    resolved_by = models.ForeignKey(
+        User,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="resolved_report_flags",
+    )
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
@@ -494,7 +787,132 @@ class ReportFlag(models.Model):
         ]
 
     def __str__(self):
-        return f"Flag ({self.reason}) on {self.report.reference}"
+        return f"Flag ({self.reason}, {self.status}) on {self.report.reference}"
+
+
+MODERATION_ACTION_FLAG_RESOLVED = "flag_resolved"
+MODERATION_ACTION_FLAG_DISMISSED = "flag_dismissed"
+MODERATION_ACTION_REPORT_HIDDEN = "report_hidden"
+MODERATION_ACTION_REPORT_RESTORED = "report_restored"
+
+MODERATION_ACTION_CHOICES = [
+    (MODERATION_ACTION_FLAG_RESOLVED, "Flag resolved"),
+    (MODERATION_ACTION_FLAG_DISMISSED, "Flag dismissed"),
+    (MODERATION_ACTION_REPORT_HIDDEN, "Report hidden"),
+    (MODERATION_ACTION_REPORT_RESTORED, "Report restored"),
+]
+
+
+class ReportModerationEvent(models.Model):
+    """Append-only audit trail for platform moderation decisions.
+
+    Records flag decisions and report visibility changes together with the
+    deciding administrator and optional note. Moderation events are exposed
+    only through platform-admin endpoints and never through public or
+    authority serializers.
+    """
+
+    report = models.ForeignKey(
+        Report,
+        on_delete=models.CASCADE,
+        related_name="moderation_events",
+    )
+    flag = models.ForeignKey(
+        ReportFlag,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="moderation_events",
+    )
+    actor = models.ForeignKey(
+        User,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="moderation_events",
+    )
+    action = models.CharField(max_length=32, choices=MODERATION_ACTION_CHOICES)
+    note = models.CharField(max_length=255, blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at", "-id"]
+        indexes = [
+            models.Index(fields=["report", "-created_at"]),
+            models.Index(fields=["-created_at"]),
+        ]
+
+    def __str__(self):
+        return f"{self.action} on {self.report.reference}"
+
+
+class Notification(models.Model):
+    """In-app notification for a single recipient.
+
+    Notifications are always scoped to one recipient and reference the
+    report that triggered them. Read state is tracked with ``read_at``
+    (null = unread). Content is generated server-side; client payloads
+    never supply titles, bodies, or recipients.
+    """
+
+    KIND_STATUS_CHANGE = "status_change"
+    KIND_COMMENT = "comment"
+    KIND_ASSIGNMENT = "assignment"
+    KIND_MODERATION = "moderation"
+
+    KIND_CHOICES = [
+        (KIND_STATUS_CHANGE, "Report status change"),
+        (KIND_COMMENT, "New comment"),
+        (KIND_ASSIGNMENT, "Report assignment"),
+        (KIND_MODERATION, "Moderation action"),
+    ]
+
+    recipient = models.ForeignKey(
+        User,
+        on_delete=models.CASCADE,
+        related_name="notifications",
+    )
+    kind = models.CharField(max_length=20, choices=KIND_CHOICES)
+    report = models.ForeignKey(
+        Report,
+        on_delete=models.CASCADE,
+        related_name="notifications",
+    )
+    title = models.CharField(max_length=200)
+    body = models.TextField(blank=True, default="")
+    read_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at", "-id"]
+        indexes = [
+            models.Index(fields=["recipient", "-created_at"]),
+            models.Index(fields=["recipient", "read_at"]),
+        ]
+
+    @property
+    def is_read(self):
+        return self.read_at is not None
+
+    def __str__(self):
+        return f"{self.kind} for {self.recipient_id}: {self.title}"
+
+
+def create_notification(recipient, report, kind, title, body=""):
+    """Create a notification unless recipient is missing or is the actor.
+
+    Callers are responsible for skipping self-notifications; this helper
+    only guards against a missing recipient.
+    """
+    if recipient is None:
+        return None
+    return Notification.objects.create(
+        recipient=recipient,
+        report=report,
+        kind=kind,
+        title=title[:200],
+        body=body or "",
+    )
 
 
 @receiver(pre_save, sender=User)

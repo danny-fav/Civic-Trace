@@ -1,8 +1,18 @@
 import { Link } from 'react-router-dom';
 import { REPORT_STATUSES, ISSUE_CATEGORIES } from '../../utils/civicConstants.js';
 import { StatusBadge } from '../../components/StatusBadge.jsx';
+import { buildPageSeo } from '../../utils/seo.js';
+import { useDocumentSeo } from '../../hooks/useDocumentSeo.js';
+
+const ABOUT_SEO = buildPageSeo({
+  title: 'About CivicTrace',
+  description:
+    'How CivicTrace helps Nigerian residents report infrastructure issues, corroborate local priorities, and follow authority resolution transparency.',
+  path: '/about',
+});
 
 export function AboutPage() {
+  useDocumentSeo(ABOUT_SEO);
   return (
     <div className="max-w-5xl mx-auto px-4 sm:px-6 lg:px-8 py-10 space-y-10">
       <div className="space-y-3 pb-6 border-b border-[#E2E8F0] dark:border-[#30414D]">

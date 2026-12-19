@@ -1,84 +1,6 @@
 """Serializers for CivicTrace authentication endpoints.
 
 Registration, login, and user profile serialization for Stage 4D.
-"""
-
-from django.contrib.auth import authenticate, get_user_model
-from django.contrib.auth.password_validation import validate_password
-from django.core.exceptions import ValidationError
-from rest_framework import serializers
-
-User = get_user_model()
-
-
-class RegistrationSerializer(serializers.Serializer):
-    """Serializer for public resident registration.
-
-    Always creates a resident account. Never accepts role or organization
-    from the client. Password validation is enforced via Django validators.
-    """
-
-    email = serializers.EmailField(required=True)
-    password = serializers.CharField(required=True, write_only=True)
-    password_confirm = serializers.CharField(required=True, write_only=True)
-
-    def validate_email(self, value):
-        value = value.lower().strip()
-        if User.objects.filter(email__iexact=value).exists():
-            raise serializers.ValidationError(
-                "An account with this email already exists."
-            )
-        return value
-
-    def validate(self, attrs):
-        if attrs["password"] != attrs["password_confirm"]:
-            raise serializers.ValidationError(
-                {"password_confirm": "Password confirmation does not match."}
-            )
-        try:
-            validate_password(attrs["password"])
-        except ValidationError as exc:
-            raise serializers.ValidationError({"password": list(exc.messages)})
-        return attrs
-
-    def create(self, validated_data):
-        return User.objects.create_user(
-            email=validated_data["email"],
-            password=validated_data["password"],
-        )
-
-
-class LoginSerializer(serializers.Serializer):
-    """Serializer for email/password login.
-
-    Returns the authenticated user in validated_data["user"].
-    All failures return a generic "Invalid email or password." message to
-    avoid revealing whether an email exists.
-    """
-
-    email = serializers.EmailField(required=True)
-    password = serializers.CharField(required=True, write_only=True)
-
-    def validate(self, attrs):
-        email = attrs.get("email", "").strip().lower()
-        password = attrs.get("password", "")
-
-        user = authenticate(
-            request=self.context.get("request"), email=email, password=password
-        )
-
-        if user is None:
-            raise serializers.ValidationError("Invalid email or password.")
-        if not user.is_active:
-            raise serializers.ValidationError("Invalid email or password.")
-
-        attrs["user"] = user
-        return attrs
-
-
-"""Serializers for CivicTrace authentication endpoints.
-
-Registration, login, and user profile serialization for Stage 4D.
 Stage 4E.1 adds category and report serialization.
 Stage 4E.2 adds report photo serialization.
 """
@@ -91,32 +13,100 @@ from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError
 from rest_framework import serializers
 
-from core.models import Category, Organization, Report, ReportComment, ReportFlag, ReportPhoto, ReportStatusHistory, ReportSupport, UserRoleHistory, UserStatusHistory
-from core.models import REPORT_FLAG_REASON_CHOICES, REPORT_STATUS_CHOICES
+from core.models import (
+    Category,
+    Notification,
+    Organization,
+    OrganizationClaimRequest,
+    PasswordResetToken,
+    Report,
+    ReportComment,
+    ReportFlag,
+    ReportModerationEvent,
+    ReportPhoto,
+    ReportResolutionPhoto,
+    ReportStatusHistory,
+    ReportSupport,
+    UserOrganizationHistory,
+    UserRoleHistory,
+    UserStatusHistory,
+)
+from core.civic_constants import SUPPORTED_STATES, validate_state_and_lga
+from core.models import REPORT_FLAG_REASON_CHOICES, REPORT_FLAG_STATUS_DISMISSED, REPORT_FLAG_STATUS_RESOLVED, REPORT_STATUS_CHOICES
 
 User = get_user_model()
 
 MAX_PHOTO_SIZE = 5 * 1024 * 1024  # 5 MB
 MAX_PHOTOS_PER_REPORT = 4
+MAX_RESOLUTION_PHOTOS_PER_REPORT = 4
 ALLOWED_IMAGE_FORMATS = {"JPEG", "PNG", "WEBP"}
+
+
+def validate_upload_image(value):
+    """Validate an uploaded image by inspecting its actual content.
+
+    Enforces the 5 MB size limit, verifies the file decodes cleanly with
+    Pillow, restricts formats to JPEG/PNG/WebP, and guards against
+    decompression bombs. Shared by resident report photos and authority
+    resolution evidence uploads.
+    """
+    if value.size > MAX_PHOTO_SIZE:
+        raise serializers.ValidationError("Image file too large (max 5 MB).")
+
+    try:
+        img = Image.open(value)
+        img.verify()
+    except Exception:
+        raise serializers.ValidationError("Invalid or corrupted image file.")
+
+    try:
+        value.seek(0)
+        img = Image.open(value)
+        img.load()
+    except Exception:
+        raise serializers.ValidationError("Invalid or corrupted image file.")
+
+    if img.format not in ALLOWED_IMAGE_FORMATS:
+        raise serializers.ValidationError(
+            f"Unsupported image format: {img.format}. Allowed: JPEG, PNG, WebP."
+        )
+
+    if hasattr(Image, "MAX_IMAGE_PIXELS") and Image.MAX_IMAGE_PIXELS is not None:
+        if img.width * img.height > Image.MAX_IMAGE_PIXELS:
+            raise serializers.ValidationError("Image dimensions too large.")
+
+    return value
 
 
 class RegistrationSerializer(serializers.Serializer):
     """Serializer for public resident registration.
 
     Always creates a resident account. Never accepts role or organization
-    from the client. Password validation is enforced via Django validators.
+    from the client. Collects name, state, and LGA validated against the
+    canonical state/LGA list shared with the frontend civicConstants.
+    Password validation is enforced via Django validators.
     """
 
     email = serializers.EmailField(required=True)
     password = serializers.CharField(required=True, write_only=True)
     password_confirm = serializers.CharField(required=True, write_only=True)
+    name = serializers.CharField(required=True, max_length=150)
+    state = serializers.CharField(required=True, max_length=100)
+    lga = serializers.CharField(required=True, max_length=100)
 
     def validate_email(self, value):
         value = value.lower().strip()
         if User.objects.filter(email__iexact=value).exists():
             raise serializers.ValidationError(
                 "An account with this email already exists."
+            )
+        return value
+
+    def validate_name(self, value):
+        value = (value or "").strip()
+        if len(value) < 2:
+            raise serializers.ValidationError(
+                "Enter your full name (at least 2 characters)."
             )
         return value
 
@@ -129,12 +119,23 @@ class RegistrationSerializer(serializers.Serializer):
             validate_password(attrs["password"])
         except ValidationError as exc:
             raise serializers.ValidationError({"password": list(exc.messages)})
+        state = (attrs.get("state") or "").strip()
+        lga = (attrs.get("lga") or "").strip()
+        try:
+            validate_state_and_lga(state, lga)
+        except ValidationError as exc:
+            raise serializers.ValidationError(exc.message_dict)
+        attrs["state"] = state
+        attrs["lga"] = lga
         return attrs
 
     def create(self, validated_data):
         return User.objects.create_user(
             email=validated_data["email"],
             password=validated_data["password"],
+            name=validated_data["name"],
+            state=validated_data["state"],
+            lga=validated_data["lga"],
         )
 
 
@@ -253,6 +254,61 @@ class UserProfileUpdateSerializer(serializers.Serializer):
         return attrs
 
 
+class PasswordResetRequestSerializer(serializers.Serializer):
+    """Request a password-reset email. Existence is never revealed."""
+
+    email = serializers.EmailField(required=True)
+
+
+class PasswordResetConfirmSerializer(serializers.Serializer):
+    """Confirm a password reset with a single-use token and new password."""
+
+    token = serializers.CharField(required=True)
+    password = serializers.CharField(required=True, write_only=True)
+    password_confirm = serializers.CharField(required=True, write_only=True)
+
+    def validate(self, attrs):
+        if attrs["password"] != attrs["password_confirm"]:
+            raise serializers.ValidationError(
+                {"password_confirm": "Password confirmation does not match."}
+            )
+        try:
+            validate_password(attrs["password"])
+        except ValidationError as exc:
+            raise serializers.ValidationError({"password": list(exc.messages)})
+        return attrs
+
+
+class ChangePasswordSerializer(serializers.Serializer):
+    """Change the authenticated user's password after verifying the current one."""
+
+    current_password = serializers.CharField(required=True, write_only=True)
+    new_password = serializers.CharField(required=True, write_only=True)
+    new_password_confirm = serializers.CharField(required=True, write_only=True)
+
+    def validate(self, attrs):
+        user = self.context.get("user")
+        if not user or not user.check_password(attrs["current_password"]):
+            raise serializers.ValidationError(
+                {"current_password": "Current password is incorrect."}
+            )
+        if attrs["new_password"] != attrs["new_password_confirm"]:
+            raise serializers.ValidationError(
+                {"new_password_confirm": "Password confirmation does not match."}
+            )
+        if attrs["current_password"] == attrs["new_password"]:
+            raise serializers.ValidationError(
+                {"new_password": "New password must be different from the current password."}
+            )
+        try:
+            validate_password(attrs["new_password"], user=user)
+        except ValidationError as exc:
+            raise serializers.ValidationError(
+                {"new_password": list(exc.messages)}
+            )
+        return attrs
+
+
 class CategorySerializer(serializers.ModelSerializer):
     """Serializer for Category model.
 
@@ -261,7 +317,81 @@ class CategorySerializer(serializers.ModelSerializer):
 
     class Meta:
         model = Category
-        fields = ("name", "slug", "description", "sla_hours", "is_active", "lead_agency")
+        fields = ("id", "name", "slug", "description", "sla_hours", "is_active", "lead_agency")
+        read_only_fields = ("id",)
+
+
+class CategoryUpdateSerializer(serializers.Serializer):
+    """Serializer for PATCH /api/v1/categories/<id>/ (platform admin only).
+
+    Permits editing name, description, sla_hours, lead_agency, and the
+    active flag. Slug is immutable after creation so existing references
+    remain stable.
+    """
+
+    name = serializers.CharField(max_length=100, required=False)
+    description = serializers.CharField(required=False, allow_blank=True)
+    sla_hours = serializers.IntegerField(required=False, min_value=1, max_value=720)
+    lead_agency = serializers.CharField(
+        max_length=255, required=False, allow_blank=True
+    )
+    is_active = serializers.BooleanField(required=False)
+
+    def __init__(self, *args, **kwargs):
+        self.category = kwargs.pop("category", None)
+        super().__init__(*args, **kwargs)
+
+    def validate_name(self, value):
+        cleaned = value.strip()
+        if len(cleaned) < 3:
+            raise serializers.ValidationError(
+                "Category name must be at least 3 characters."
+            )
+        qs = Category.objects.filter(name__iexact=cleaned)
+        if self.category is not None:
+            qs = qs.exclude(pk=self.category.pk)
+        if qs.exists():
+            raise serializers.ValidationError(
+                "A category with this name already exists."
+            )
+        return cleaned
+
+    def validate_description(self, value):
+        return value.strip()
+
+    def validate_lead_agency(self, value):
+        return value.strip()
+
+
+class ReportTimelineEntrySerializer(serializers.ModelSerializer):
+    """Public timeline entry for a report status transition.
+
+    Exposes the transition, optional reason, timestamp, and a safe
+    role-based actor label. Never exposes the acting user's identity.
+    """
+
+    actor_label = serializers.SerializerMethodField()
+
+    class Meta:
+        model = ReportStatusHistory
+        fields = (
+            "previous_status",
+            "new_status",
+            "reason",
+            "changed_at",
+            "actor_label",
+        )
+        read_only_fields = fields
+
+    def get_actor_label(self, obj):
+        user = obj.changed_by
+        if user is None:
+            return "System"
+        if user.role == "admin":
+            return "Platform administrator"
+        if user.role == "authority":
+            return "Authority staff"
+        return "System"
 
 
 class ReportListSerializer(serializers.ModelSerializer):
@@ -278,6 +408,15 @@ class ReportListSerializer(serializers.ModelSerializer):
     reporter_display = serializers.SerializerMethodField()
     category_name = serializers.CharField(source="category.name", read_only=True)
     category_slug = serializers.CharField(source="category.slug", read_only=True)
+    category_sla_hours = serializers.IntegerField(
+        source="category.sla_hours", read_only=True
+    )
+    assigned_agency_id = serializers.IntegerField(
+        source="assigned_agency.id", read_only=True, allow_null=True
+    )
+    assigned_agency_name = serializers.CharField(
+        source="assigned_agency.name", read_only=True, allow_null=True
+    )
     supporters_count = serializers.SerializerMethodField()
     supported_by_me = serializers.SerializerMethodField()
 
@@ -290,6 +429,7 @@ class ReportListSerializer(serializers.ModelSerializer):
             "description",
             "category_name",
             "category_slug",
+            "category_sla_hours",
             "status",
             "priority",
             "state",
@@ -298,9 +438,13 @@ class ReportListSerializer(serializers.ModelSerializer):
             "latitude",
             "longitude",
             "reporter_display",
+            "assigned_agency_id",
+            "assigned_agency_name",
+            "is_hidden",
             "supporters_count",
             "supported_by_me",
             "created_at",
+            "updated_at",
         )
         read_only_fields = fields
 
@@ -331,7 +475,18 @@ class ReportDetailSerializer(serializers.ModelSerializer):
     reporter_display = serializers.SerializerMethodField()
     category_name = serializers.CharField(source="category.name", read_only=True)
     category_slug = serializers.CharField(source="category.slug", read_only=True)
+    category_sla_hours = serializers.IntegerField(
+        source="category.sla_hours", read_only=True
+    )
+    assigned_agency_id = serializers.IntegerField(
+        source="assigned_agency.id", read_only=True, allow_null=True
+    )
+    assigned_agency_name = serializers.CharField(
+        source="assigned_agency.name", read_only=True, allow_null=True
+    )
     photos = serializers.SerializerMethodField()
+    resolution_photos = serializers.SerializerMethodField()
+    status_history = serializers.SerializerMethodField()
     supporters_count = serializers.SerializerMethodField()
     supported_by_me = serializers.SerializerMethodField()
 
@@ -344,6 +499,7 @@ class ReportDetailSerializer(serializers.ModelSerializer):
             "description",
             "category_name",
             "category_slug",
+            "category_sla_hours",
             "status",
             "priority",
             "state",
@@ -352,7 +508,12 @@ class ReportDetailSerializer(serializers.ModelSerializer):
             "latitude",
             "longitude",
             "reporter_display",
+            "assigned_agency_id",
+            "assigned_agency_name",
+            "is_hidden",
             "photos",
+            "resolution_photos",
+            "status_history",
             "supporters_count",
             "supported_by_me",
             "created_at",
@@ -376,8 +537,106 @@ class ReportDetailSerializer(serializers.ModelSerializer):
         photos = obj.photos.all()
         return ReportPhotoSerializer(photos, many=True, context=self.context).data
 
+    def get_resolution_photos(self, obj):
+        photos = obj.resolution_photos.all()
+        return ReportResolutionPhotoSerializer(
+            photos, many=True, context=self.context
+        ).data
 
-class ReportCreateSerializer(serializers.ModelSerializer):
+    def get_status_history(self, obj):
+        entries = obj.status_history.select_related("changed_by").order_by(
+            "changed_at", "id"
+        )
+        return ReportTimelineEntrySerializer(entries, many=True).data
+
+
+class ReportCoordinateValidationMixin:
+    """Validate optional latitude/longitude pairs on report write endpoints.
+
+    Coordinates are optional for legacy reports, but when present they must
+    form a complete WGS84 pair within valid numeric bounds. Reports with
+    missing coordinates are still listed and simply omitted from the map.
+    """
+
+    def validate_latitude(self, value):
+        if value is not None and not (-90 <= float(value) <= 90):
+            raise serializers.ValidationError(
+                "Latitude must be between -90 and 90 degrees."
+            )
+        return value
+
+    def validate_longitude(self, value):
+        if value is not None and not (-180 <= float(value) <= 180):
+            raise serializers.ValidationError(
+                "Longitude must be between -180 and 180 degrees."
+            )
+        return value
+
+    def validate_coordinates(self, attrs):
+        if "latitude" not in attrs and "longitude" not in attrs:
+            return attrs
+        instance = getattr(self, "instance", None)
+        if "latitude" in attrs:
+            latitude = attrs["latitude"]
+        elif instance is not None:
+            latitude = instance.latitude
+        else:
+            latitude = None
+
+        if "longitude" in attrs:
+            longitude = attrs["longitude"]
+        elif instance is not None:
+            longitude = instance.longitude
+        else:
+            longitude = None
+
+        if (latitude is None) != (longitude is None):
+            raise serializers.ValidationError(
+                {
+                    "non_field_errors": [
+                        "Provide both latitude and longitude, or leave both empty."
+                    ]
+                }
+            )
+        return attrs
+
+
+class ReportMapMarkerSerializer(serializers.ModelSerializer):
+    """Lightweight, privacy-safe report representation for the public map.
+
+    Only fields needed to plot and summarize a marker are exposed. Reporter
+    identity and contact information are never included.
+    """
+
+    category_name = serializers.CharField(source="category.name", read_only=True)
+    category_slug = serializers.CharField(source="category.slug", read_only=True)
+    supporters_count = serializers.SerializerMethodField()
+
+    class Meta:
+        model = Report
+        fields = (
+            "id",
+            "reference",
+            "title",
+            "category_name",
+            "category_slug",
+            "status",
+            "priority",
+            "state",
+            "lga",
+            "location",
+            "latitude",
+            "longitude",
+            "supporters_count",
+            "created_at",
+        )
+        read_only_fields = fields
+
+    def get_supporters_count(self, obj):
+        return len(list(obj.supports.all()))
+
+
+class ReportCreateSerializer(ReportCoordinateValidationMixin, serializers.ModelSerializer):
     """Serializer for report creation.
 
     Residents can only submit content and location fields.
@@ -410,13 +669,16 @@ class ReportCreateSerializer(serializers.ModelSerializer):
         # Residents cannot set priority; always default to Normal
         return "Normal"
 
+    def validate(self, attrs):
+        return self.validate_coordinates(attrs)
+
     def create(self, validated_data):
         validated_data["reporter"] = self.context["request"].user
         validated_data["status"] = "Submitted"
         return super().create(validated_data)
 
 
-class ReportEditSerializer(serializers.ModelSerializer):
+class ReportEditSerializer(ReportCoordinateValidationMixin, serializers.ModelSerializer):
     """Serializer for editing a resident's own Submitted report.
 
     Only title, description, category, state, lga, location, latitude,
@@ -458,7 +720,7 @@ class ReportEditSerializer(serializers.ModelSerializer):
                 raise serializers.ValidationError(
                     {field: "This field cannot be modified."}
                 )
-        return attrs
+        return self.validate_coordinates(attrs)
 
 
 class ReportPhotoSerializer(serializers.ModelSerializer):
@@ -495,37 +757,7 @@ class ReportPhotoUploadSerializer(serializers.Serializer):
     caption = serializers.CharField(max_length=255, required=False, allow_blank=True)
 
     def validate_image(self, value):
-        # Enforce 5 MB size limit before any image decoding
-        if value.size > MAX_PHOTO_SIZE:
-            raise serializers.ValidationError("Image file too large (max 5 MB).")
-
-        # Validate actual image content using Pillow
-        try:
-            img = Image.open(value)
-            img.verify()
-        except Exception:
-            raise serializers.ValidationError("Invalid or corrupted image file.")
-
-        # Reopen and fully decode to catch truncated/corrupted files
-        try:
-            value.seek(0)
-            img = Image.open(value)
-            img.load()
-        except Exception:
-            raise serializers.ValidationError("Invalid or corrupted image file.")
-
-        # Enforce allowed formats
-        if img.format not in ALLOWED_IMAGE_FORMATS:
-            raise serializers.ValidationError(
-                f"Unsupported image format: {img.format}. Allowed: JPEG, PNG, WebP."
-            )
-
-        # Decompression bomb protection
-        if hasattr(Image, "MAX_IMAGE_PIXELS") and Image.MAX_IMAGE_PIXELS is not None:
-            if img.width * img.height > Image.MAX_IMAGE_PIXELS:
-                raise serializers.ValidationError("Image dimensions too large.")
-
-        return value
+        return validate_upload_image(value)
 
     def create(self, validated_data):
         from django.core.files.storage import default_storage
@@ -555,6 +787,72 @@ class ReportPhotoUploadSerializer(serializers.Serializer):
             raise
 
         return photo
+
+
+class ReportResolutionPhotoSerializer(serializers.ModelSerializer):
+    """Read-only serializer for authority resolution evidence photos."""
+
+    image_url = serializers.SerializerMethodField()
+
+    class Meta:
+        model = ReportResolutionPhoto
+        fields = ("id", "image_url", "caption", "uploaded_at")
+        read_only_fields = fields
+
+    def get_image_url(self, obj):
+        request = self.context.get("request")
+        if obj.image and hasattr(obj.image, "url"):
+            url = obj.image.url
+            if request is not None:
+                return request.build_absolute_uri(url)
+            return url
+        return None
+
+
+class ReportResolutionPhotoUploadSerializer(serializers.Serializer):
+    """Serializer for authority resolution evidence uploads.
+
+    Uses the same content-based validation as resident photos (5 MB limit,
+    JPEG/PNG/WebP only, Pillow decode check).
+    """
+
+    image = serializers.ImageField()
+    caption = serializers.CharField(max_length=255, required=False, allow_blank=True)
+
+    def validate_image(self, value):
+        return validate_upload_image(value)
+
+    def validate_caption(self, value):
+        return (value or "").strip()
+
+    def create(self, validated_data):
+        from django.core.files.storage import default_storage
+
+        report = self.context["report"]
+        image_file = validated_data["image"]
+        caption = validated_data.get("caption", "")
+
+        instance = ReportResolutionPhoto(
+            report=report,
+            caption=caption,
+            uploaded_by=self.context.get("uploaded_by"),
+        )
+        # Generate the upload_to path explicitly so the stored file is
+        # cleaned up if database persistence fails.
+        filename = instance.image.field.generate_filename(instance, image_file.name)
+        stored_name = default_storage.save(filename, image_file)
+        instance.image = stored_name
+
+        try:
+            instance.save()
+        except Exception:
+            try:
+                default_storage.delete(stored_name)
+            except Exception:
+                pass
+            raise
+
+        return instance
 
 
 # --- Stage 4E.3: Status update and assignment serializers ---
@@ -641,7 +939,11 @@ class ReportStatusUpdateSerializer(serializers.Serializer):
     def save(self):
         from django.db import transaction
         from django.utils import timezone
-        from core.models import ReportStatusHistory
+        from core.models import (
+            Notification,
+            ReportStatusHistory,
+            create_notification,
+        )
 
         new_status = self.validated_data["new_status"]
         reason = (self.validated_data.get("reason") or "").strip()
@@ -675,6 +977,20 @@ class ReportStatusUpdateSerializer(serializers.Serializer):
                 changed_by=self.user,
                 reason=reason,
             )
+
+            actor_id = getattr(self.user, "id", None)
+            if self.report.reporter_id and self.report.reporter_id != actor_id:
+                reason_suffix = f" Reason: {reason}" if reason else ""
+                create_notification(
+                    recipient=self.report.reporter,
+                    report=self.report,
+                    kind=Notification.KIND_STATUS_CHANGE,
+                    title=f"Report {self.report.reference}: {new_status}",
+                    body=(
+                        f'Your report "{self.report.title}" moved from '
+                        f"{previous_status} to {new_status}.{reason_suffix}"
+                    ),
+                )
 
             # Refresh the in-memory object to reflect the update.
             self.report.refresh_from_db()
@@ -772,6 +1088,36 @@ class ReportFlagCreateSerializer(serializers.Serializer):
     reason = serializers.ChoiceField(choices=REPORT_FLAG_REASON_CHOICES, required=True)
 
 
+class NotificationSerializer(serializers.ModelSerializer):
+    """Read-only representation of a recipient's notification.
+
+    The recipient is never included; endpoints already scope querysets to
+    request.user. Report navigation fields are flattened for the client.
+    """
+
+    is_read = serializers.BooleanField(read_only=True)
+    report_id = serializers.IntegerField(source="report.id", read_only=True)
+    report_reference = serializers.CharField(
+        source="report.reference", read_only=True
+    )
+    report_title = serializers.CharField(source="report.title", read_only=True)
+
+    class Meta:
+        model = Notification
+        fields = (
+            "id",
+            "kind",
+            "title",
+            "body",
+            "report_id",
+            "report_reference",
+            "report_title",
+            "is_read",
+            "created_at",
+        )
+        read_only_fields = fields
+
+
 class ReportStatusHistorySerializer(serializers.ModelSerializer):
     """Read-only serializer for an organization-scoped status-change feed.
 
@@ -817,16 +1163,118 @@ class ReportStatusHistorySerializer(serializers.ModelSerializer):
 class ReportFlagAdminSerializer(serializers.ModelSerializer):
     """Minimal moderation representation of a report flag.
 
-    Exposes only the report reference, reason, and timestamps. Never
-    exposes the flagger's identity, email, or account identifiers.
+    Exposes only the report reference/title, reason, moderation state,
+    decision metadata, and timestamps. Never exposes the flagger's
+    identity, email, or account identifiers.
     """
 
     reference = serializers.CharField(source="report.reference", read_only=True)
+    report_id = serializers.IntegerField(source="report.id", read_only=True)
+    report_title = serializers.CharField(source="report.title", read_only=True)
+    report_is_hidden = serializers.BooleanField(
+        source="report.is_hidden", read_only=True
+    )
+    resolved_by_label = serializers.SerializerMethodField()
 
     class Meta:
         model = ReportFlag
-        fields = ("id", "reference", "reason", "created_at")
+        fields = (
+            "id",
+            "report_id",
+            "reference",
+            "report_title",
+            "report_is_hidden",
+            "reason",
+            "status",
+            "resolution_note",
+            "resolved_at",
+            "resolved_by_label",
+            "created_at",
+        )
         read_only_fields = fields
+
+    def get_resolved_by_label(self, obj):
+        if obj.resolved_by is None:
+            return None
+        if obj.resolved_by.role == "admin":
+            return "Platform administrator"
+        if obj.resolved_by.role == "authority":
+            return "Authority staff"
+        return "System"
+
+
+class ReportFlagDecisionSerializer(serializers.Serializer):
+    """Serializer for PATCH /api/v1/admin/reports/flags/<id>/."""
+
+    status = serializers.ChoiceField(
+        choices=[
+            (REPORT_FLAG_STATUS_RESOLVED, "Resolved"),
+            (REPORT_FLAG_STATUS_DISMISSED, "Dismissed"),
+        ],
+        required=True,
+    )
+    note = serializers.CharField(
+        required=False, allow_blank=True, max_length=255
+    )
+    hide_report = serializers.BooleanField(required=False, default=False)
+
+    def validate(self, attrs):
+        if attrs.get("hide_report") and attrs.get("status") != REPORT_FLAG_STATUS_RESOLVED:
+            raise serializers.ValidationError(
+                {"hide_report": "Only resolved flags can hide the report."}
+            )
+        return attrs
+
+    def validate_note(self, value):
+        return value.strip()
+
+
+class ReportVisibilitySerializer(serializers.Serializer):
+    """Serializer for PATCH /api/v1/admin/reports/<id>/visibility/."""
+
+    is_hidden = serializers.BooleanField(required=True)
+    note = serializers.CharField(
+        required=False, allow_blank=True, max_length=255
+    )
+
+    def validate_note(self, value):
+        return value.strip()
+
+
+class ReportModerationEventSerializer(serializers.ModelSerializer):
+    """Audit-trail representation of a moderation decision."""
+
+    report_id = serializers.IntegerField(source="report.id", read_only=True)
+    report_reference = serializers.CharField(
+        source="report.reference", read_only=True
+    )
+    report_title = serializers.CharField(source="report.title", read_only=True)
+    flag_id = serializers.IntegerField(source="flag.id", read_only=True, allow_null=True)
+    actor_label = serializers.SerializerMethodField()
+
+    class Meta:
+        model = ReportModerationEvent
+        fields = (
+            "id",
+            "report_id",
+            "report_reference",
+            "report_title",
+            "flag_id",
+            "action",
+            "note",
+            "actor_label",
+            "created_at",
+        )
+        read_only_fields = fields
+
+    def get_actor_label(self, obj):
+        if obj.actor is None:
+            return "System"
+        if obj.actor.role == "admin":
+            return "Platform administrator"
+        if obj.actor.role == "authority":
+            return "Authority staff"
+        return "System"
 
 
 class AdminUserDetailSerializer(serializers.ModelSerializer):
@@ -1049,12 +1497,16 @@ class OrganizationApprovalSerializer(serializers.Serializer):
 
     Changes the organization's approval_status. Supported transitions:
     pending -> approved, pending -> rejected. Once approved or rejected,
-    the status cannot be changed back to pending.
+    the status cannot be changed back to pending. An optional review note
+    is stored for the requester and admin audit history.
     """
 
     APPROVAL_STATUSES = ("pending", "approved", "rejected")
 
     approval_status = serializers.ChoiceField(choices=APPROVAL_STATUSES)
+    note = serializers.CharField(
+        required=False, allow_blank=True, max_length=500, default=""
+    )
 
     def validate_approval_status(self, value):
         instance = getattr(self, "instance", None)
@@ -1067,3 +1519,244 @@ class OrganizationApprovalSerializer(serializers.Serializer):
                 "Pending organizations can only be approved or rejected."
             )
         return value
+
+
+class OrganizationRequestStatusSerializer(serializers.ModelSerializer):
+    """Safe representation of an organization onboarding request for its requester."""
+
+    class Meta:
+        model = Organization
+        fields = (
+            "id",
+            "name",
+            "code",
+            "state",
+            "sectors",
+            "approval_status",
+            "contact_email",
+            "contact_phone",
+            "headquarters",
+            "submitted_at",
+            "reviewed_at",
+            "review_note",
+        )
+        read_only_fields = fields
+
+
+class AdminOrganizationSerializer(OrganizationSerializer):
+    """Admin view of an organization including onboarding submitter/review metadata."""
+
+    submitted_by_name = serializers.SerializerMethodField()
+    submitted_by_email = serializers.SerializerMethodField()
+    reviewed_by_name = serializers.SerializerMethodField()
+
+    class Meta(OrganizationSerializer.Meta):
+        fields = OrganizationSerializer.Meta.fields + (
+            "submitted_by_name",
+            "submitted_by_email",
+            "reviewed_by_name",
+            "reviewed_at",
+            "review_note",
+        )
+        read_only_fields = fields
+
+    def get_submitted_by_name(self, obj):
+        return obj.submitted_by.name if obj.submitted_by else ""
+
+    def get_submitted_by_email(self, obj):
+        return obj.submitted_by.email if obj.submitted_by else ""
+
+    def get_reviewed_by_name(self, obj):
+        return obj.reviewed_by.name if obj.reviewed_by else ""
+
+
+class PublicOrganizationSerializer(serializers.ModelSerializer):
+    """Minimal safe organization data for public/claim selection lists."""
+
+    class Meta:
+        model = Organization
+        fields = ("id", "name", "code", "state", "sectors", "headquarters")
+        read_only_fields = fields
+
+
+class OrganizationRequestCreateSerializer(serializers.Serializer):
+    """Validate a new-organization onboarding request."""
+
+    name = serializers.CharField(required=True, max_length=255)
+    code = serializers.CharField(required=True, max_length=50)
+    state = serializers.ChoiceField(choices=list(SUPPORTED_STATES.keys()))
+    sectors = serializers.ListField(
+        child=serializers.CharField(max_length=100),
+        allow_empty=False,
+        max_length=12,
+    )
+    contact_email = serializers.EmailField(required=True)
+    contact_phone = serializers.CharField(required=True, max_length=30)
+    headquarters = serializers.CharField(
+        required=False, allow_blank=True, max_length=255, default=""
+    )
+
+    def validate_name(self, value):
+        value = (value or "").strip()
+        if len(value) < 2:
+            raise serializers.ValidationError(
+                "Organization name must be at least 2 characters."
+            )
+        return value
+
+    def validate_code(self, value):
+        import re
+
+        value = (value or "").strip().upper()
+        if not re.match(r"^[A-Z0-9][A-Z0-9_-]{1,49}$", value):
+            raise serializers.ValidationError(
+                "Code must be 2-50 characters using letters, numbers, hyphens, or underscores."
+            )
+        if Organization.objects.filter(code__iexact=value).exists():
+            raise serializers.ValidationError(
+                "An organization with this code already exists."
+            )
+        return value
+
+    def validate_sectors(self, value):
+        cleaned = []
+        seen = set()
+        for sector in value:
+            item = (sector or "").strip()
+            if not item:
+                raise serializers.ValidationError("Sector names cannot be empty.")
+            if item in seen:
+                raise serializers.ValidationError(
+                    "Duplicate sectors are not allowed."
+                )
+            seen.add(item)
+            cleaned.append(item)
+        return cleaned
+
+    def validate_contact_phone(self, value):
+        import re
+
+        value = (value or "").strip()
+        if not re.match(r"^[0-9+()\-\s]{7,30}$", value):
+            raise serializers.ValidationError("Enter a valid contact phone number.")
+        return value
+
+    def validate_headquarters(self, value):
+        return (value or "").strip()
+
+
+class OrganizationClaimCreateSerializer(serializers.Serializer):
+    """Validate a claim request for an approved organization."""
+
+    organization = serializers.IntegerField(required=True)
+    message = serializers.CharField(
+        required=False, allow_blank=True, max_length=1000, default=""
+    )
+
+    def validate_message(self, value):
+        return (value or "").strip()
+
+
+class OrganizationClaimDecisionSerializer(serializers.Serializer):
+    """Validate an admin decision on an organization claim request."""
+
+    status = serializers.ChoiceField(
+        choices=[
+            OrganizationClaimRequest.STATUS_APPROVED,
+            OrganizationClaimRequest.STATUS_REJECTED,
+        ]
+    )
+    decision_note = serializers.CharField(
+        required=False, allow_blank=True, max_length=500, default=""
+    )
+
+
+class OrganizationClaimSerializer(serializers.ModelSerializer):
+    """Organization claim request representation (admin and own-request views)."""
+
+    user_id = serializers.IntegerField(source="user.id", read_only=True)
+    user_name = serializers.CharField(source="user.name", read_only=True)
+    user_email = serializers.EmailField(source="user.email", read_only=True)
+    user_role = serializers.CharField(source="user.role", read_only=True)
+    organization_id = serializers.IntegerField(source="organization.id", read_only=True)
+    organization_name = serializers.CharField(source="organization.name", read_only=True)
+    organization_code = serializers.CharField(source="organization.code", read_only=True)
+    organization_state = serializers.CharField(source="organization.state", read_only=True)
+    organization_approval_status = serializers.CharField(
+        source="organization.approval_status", read_only=True
+    )
+    reviewed_by_name = serializers.SerializerMethodField()
+
+    class Meta:
+        model = OrganizationClaimRequest
+        fields = (
+            "id",
+            "user_id",
+            "user_name",
+            "user_email",
+            "user_role",
+            "organization_id",
+            "organization_name",
+            "organization_code",
+            "organization_state",
+            "organization_approval_status",
+            "message",
+            "status",
+            "submitted_at",
+            "reviewed_by_name",
+            "reviewed_at",
+            "decision_note",
+        )
+        read_only_fields = fields
+
+    def get_reviewed_by_name(self, obj):
+        return obj.reviewed_by.name if obj.reviewed_by else ""
+
+
+class UserOrganizationHistorySerializer(serializers.ModelSerializer):
+    """Read-only serializer for staff organization assignment audit history."""
+
+    actor_label = serializers.SerializerMethodField()
+
+    class Meta:
+        model = UserOrganizationHistory
+        fields = (
+            "previous_organization_name",
+            "new_organization_name",
+            "changed_at",
+            "actor_label",
+            "reason",
+        )
+        read_only_fields = fields
+
+    def get_actor_label(self, obj):
+        user = obj.changed_by
+        if user is None:
+            return "System"
+        if user.role == "admin":
+            return "Platform administrator"
+        if user.role == "authority":
+            return "Authority staff"
+        return "System"
+
+
+class AdminUserOrganizationUpdateSerializer(serializers.Serializer):
+    """Serializer for PATCH /api/v1/admin/users/<id>/organization/.
+
+    Body must contain only ``organization`` (an approved organization ID or
+    null to unassign). All other fields are rejected.
+    """
+
+    organization = serializers.IntegerField(required=True, allow_null=True)
+
+    def validate(self, attrs):
+        extra = set(self.initial_data.keys()) - {"organization"}
+        if extra:
+            raise serializers.ValidationError(
+                {
+                    "non_field_errors": [
+                        "Unsupported field(s): " + ", ".join(sorted(extra)) + "."
+                    ]
+                }
+            )
+        return attrs

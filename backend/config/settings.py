@@ -1,5 +1,6 @@
 """CivicTrace Django configuration."""
 
+import sys
 from datetime import timedelta
 
 from decouple import config
@@ -12,6 +13,7 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 
 # Determine environment explicitly; defaults to local development.
 DJANGO_ENV = config("DJANGO_ENV", default="development")
+APP_VERSION = config("APP_VERSION", default="1.0.0")
 IS_PRODUCTION = DJANGO_ENV == "production"
 
 if IS_PRODUCTION:
@@ -63,6 +65,7 @@ INSTALLED_APPS = [
 ]
 
 MIDDLEWARE = [
+    "config.middleware.RequestLoggingMiddleware",
     "corsheaders.middleware.CorsMiddleware",
     "django.middleware.security.SecurityMiddleware",
     "whitenoise.middleware.WhiteNoiseMiddleware",
@@ -145,6 +148,21 @@ else:
         }
     }
 
+# Shared cache for DRF throttling and other cache-backed state. Without
+# REDIS_URL Django uses the per-process LocMemCache (fine for local dev and
+# tests, but rate limits are per-worker). Set REDIS_URL=redis://host:6379/1 in
+# multi-worker/production deployments so throttle counters are shared.
+REDIS_URL = config("REDIS_URL", default="").strip()
+if REDIS_URL:
+    CACHES = {
+        "default": {
+            "BACKEND": "django.core.cache.backends.redis.RedisCache",
+            "LOCATION": REDIS_URL,
+            "KEY_PREFIX": config("CACHE_KEY_PREFIX", default="civictrace"),
+            "TIMEOUT": 300,
+        }
+    }
+
 # Password validation
 # https://docs.djangoproject.com/en/stable/ref/settings/#auth-password-validators
 
@@ -163,6 +181,13 @@ AUTH_PASSWORD_VALIDATORS = [
     },
 ]
 
+# Use a fast password hasher when running the test suite (not production).
+# The default PBKDF2 hasher makes hundreds of test users prohibitively slow.
+if "test" in sys.argv:
+    PASSWORD_HASHERS = [
+        "django.contrib.auth.hashers.MD5PasswordHasher",
+    ]
+
 # Internationalization
 # https://docs.djangoproject.com/en/stable/topics/i18n/
 
@@ -179,11 +204,49 @@ USE_TZ = True
 
 STATIC_URL = "static/"
 STATIC_ROOT = BASE_DIR / "staticfiles"
-STATICFILES_STORAGE = "whitenoise.storage.CompressedManifestStaticFilesStorage"
 
-# Media files (user-uploaded report photos)
+# Media files (user-uploaded report photos and resolution evidence)
 MEDIA_URL = "/media/"
 MEDIA_ROOT = BASE_DIR / "media"
+
+# Django 5.x storage configuration. Static files are served by WhiteNoise with
+# a compressed manifest; media defaults to local disk in development.
+STORAGES = {
+    "default": {
+        "BACKEND": "django.core.files.storage.FileSystemStorage",
+    },
+    "staticfiles": {
+        "BACKEND": "whitenoise.storage.CompressedManifestStaticFilesStorage",
+    },
+}
+
+# Optional S3-compatible persistent media storage (AWS S3, DigitalOcean
+# Spaces, Cloudflare R2, MinIO, Wasabi, etc.). Set AWS_STORAGE_BUCKET_NAME
+# plus credentials (instance profile/IRSA also works when keys are omitted).
+# Requires `django-storages[s3]` (in requirements.txt).
+AWS_STORAGE_BUCKET_NAME = config("AWS_STORAGE_BUCKET_NAME", default="").strip()
+if AWS_STORAGE_BUCKET_NAME:
+    STORAGES["default"] = {
+        "BACKEND": "storages.backends.s3.S3Storage",
+        "OPTIONS": {
+            "bucket_name": AWS_STORAGE_BUCKET_NAME,
+            "region_name": config("AWS_S3_REGION_NAME", default="") or None,
+            "endpoint_url": config("AWS_S3_ENDPOINT_URL", default="") or None,
+            "custom_domain": config("AWS_S3_CUSTOM_DOMAIN", default="") or None,
+            "location": config("AWS_LOCATION", default="media"),
+            "access_key": config("AWS_ACCESS_KEY_ID", default="") or None,
+            "secret_key": config("AWS_SECRET_ACCESS_KEY", default="") or None,
+            "addressing_style": config("AWS_S3_ADDRESSING_STYLE", default="") or None,
+            "querystring_auth": config("AWS_QUERYSTRING_AUTH", default=True, cast=bool),
+            "file_overwrite": False,
+            "default_acl": None,
+        },
+    }
+
+# Serve MEDIA_ROOT through Django only when explicitly enabled for single-node
+# or Docker Compose parity deployments without object storage. Production
+# deployments should use S3-compatible storage or a reverse proxy/CDN.
+SERVE_MEDIA_FILES = config("SERVE_MEDIA_FILES", default=False, cast=bool)
 
 # Default primary key field type
 # https://docs.djangoproject.com/en/stable/ref/settings/#default-auto-field
@@ -192,6 +255,31 @@ DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 
 # Custom user model: email-based authentication
 AUTH_USER_MODEL = "core.User"
+
+# Public frontend base URL used to build password-reset links.
+FRONTEND_URL = config("FRONTEND_URL", default="http://localhost:5173")
+
+# Password reset token lifetime (minutes). Tokens are also single-use.
+PASSWORD_RESET_TIMEOUT_MINUTES = config(
+    "PASSWORD_RESET_TIMEOUT_MINUTES", default=30, cast=int
+)
+
+# Transactional email configuration.
+# Development defaults to console output; tests use Django's locmem backend.
+EMAIL_BACKEND = config(
+    "EMAIL_BACKEND",
+    default="django.core.mail.backends.console.EmailBackend",
+)
+EMAIL_HOST = config("EMAIL_HOST", default="localhost")
+EMAIL_PORT = config("EMAIL_PORT", default=587, cast=int)
+EMAIL_HOST_USER = config("EMAIL_HOST_USER", default="")
+EMAIL_HOST_PASSWORD = config("EMAIL_HOST_PASSWORD", default="")
+EMAIL_USE_TLS = config("EMAIL_USE_TLS", default=True, cast=bool)
+EMAIL_USE_SSL = config("EMAIL_USE_SSL", default=False, cast=bool)
+EMAIL_TIMEOUT = config("EMAIL_TIMEOUT", default=10, cast=int)
+DEFAULT_FROM_EMAIL = config(
+    "DEFAULT_FROM_EMAIL", default="CivicTrace <no-reply@civictrace.ng>"
+)
 
 # Django REST Framework configuration
 REST_FRAMEWORK = {
@@ -216,6 +304,9 @@ CORS_ALLOWED_ORIGINS = [
 ]
 
 CORS_ALLOW_CREDENTIALS = True
+
+# Expose the request correlation id so clients can quote it in bug reports.
+CORS_EXPOSE_HEADERS = ["X-Request-ID"]
 
 # Allow all headers needed by the frontend API client
 CORS_ALLOW_HEADERS = [
@@ -294,3 +385,70 @@ if IS_PRODUCTION:
     if SECURE_HSTS_SECONDS > 0:
         SECURE_HSTS_INCLUDE_SUBDOMAINS = config("SECURE_HSTS_INCLUDE_SUBDOMAINS", default=False, cast=bool)
         SECURE_HSTS_PRELOAD = config("SECURE_HSTS_PRELOAD", default=False, cast=bool)
+
+
+# ---------------------------------------------------------------------------
+# Phase 8: Observability (Sentry + structured logging)
+# ---------------------------------------------------------------------------
+
+# Optional error tracking. No-op when SENTRY_DSN is unset.
+SENTRY_DSN = config("SENTRY_DSN", default="").strip()
+SENTRY_TRACES_SAMPLE_RATE = config(
+    "SENTRY_TRACES_SAMPLE_RATE", default=0.0, cast=float
+)
+if SENTRY_DSN:
+    try:
+        import sentry_sdk
+        from sentry_sdk.integrations.django import DjangoIntegration
+    except ImportError as exc:
+        raise ImproperlyConfigured(
+            "SENTRY_DSN is set but sentry-sdk is not installed. "
+            "Install backend requirements."
+        ) from exc
+    sentry_sdk.init(
+        dsn=SENTRY_DSN,
+        integrations=[DjangoIntegration()],
+        environment=DJANGO_ENV,
+        release=f"civictrace@{APP_VERSION}",
+        traces_sample_rate=max(0.0, min(1.0, SENTRY_TRACES_SAMPLE_RATE)),
+        send_default_pii=False,
+    )
+
+LOG_LEVEL = config("LOG_LEVEL", default="INFO").upper()
+LOGGING = {
+    "version": 1,
+    "disable_existing_loggers": False,
+    "filters": {
+        "request_id": {"()": "config.middleware.RequestIdFilter"},
+    },
+    "formatters": {
+        "console": {
+            "format": "{asctime} {levelname} {name} [{request_id}] {message}",
+            "style": "{",
+        },
+        "json": {"()": "config.log_formatters.JsonFormatter"},
+    },
+    "handlers": {
+        "console": {
+            "class": "logging.StreamHandler",
+            "filters": ["request_id"],
+            "formatter": "json" if IS_PRODUCTION else "console",
+        },
+    },
+    "root": {
+        "handlers": ["console"],
+        "level": LOG_LEVEL,
+    },
+    "loggers": {
+        "django": {
+            "handlers": ["console"],
+            "level": LOG_LEVEL,
+            "propagate": False,
+        },
+        "civictrace": {
+            "handlers": ["console"],
+            "level": LOG_LEVEL,
+            "propagate": False,
+        },
+    },
+}

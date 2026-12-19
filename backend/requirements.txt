@@ -7,3 +7,6 @@ Pillow==12.3.0
 gunicorn==23.0.0
 whitenoise==6.8.0
 psycopg[binary]==3.3.10
+django-storages[s3]==1.14.4
+sentry-sdk[django]==2.14.0
+redis==5.0.8

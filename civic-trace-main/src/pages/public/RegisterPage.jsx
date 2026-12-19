@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { AlertCircle, Info } from 'lucide-react';
 import { useAppState } from '../../context/AppStateContext.jsx';
+import { NIGERIAN_STATES } from '../../utils/civicConstants.js';
 import { validateRegisterForm } from '../../utils/reportLogic.js';
 
 export function RegisterPage() {
@@ -10,6 +11,8 @@ export function RegisterPage() {
 
   const [fullName, setFullName] = useState('');
   const [email, setEmail] = useState('');
+  const [stateName, setStateName] = useState(NIGERIAN_STATES[0].name);
+  const [lga, setLga] = useState(NIGERIAN_STATES[0].lgas[0]);
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [acceptTerms, setAcceptTerms] = useState(false);
@@ -22,6 +25,8 @@ export function RegisterPage() {
     const validation = validateRegisterForm({
       fullName,
       email,
+      state: stateName,
+      lga,
       password,
       confirmPassword,
       acceptTerms,
@@ -37,6 +42,8 @@ export function RegisterPage() {
       const result = await register({
         fullName,
         email,
+        state: stateName,
+        lga,
         password,
         confirmPassword,
         acceptTerms,
@@ -127,6 +134,71 @@ export function RegisterPage() {
                     {errors.email}
                   </p>
                 )}
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="reg-state"
+                    className="block text-sm font-medium text-[#102A43] dark:text-[#F2F6F8]"
+                  >
+                    State
+                  </label>
+                  <select
+                    id="reg-state"
+                    value={stateName}
+                    onChange={(e) => {
+                      const nextState = e.target.value;
+                      setStateName(nextState);
+                      const found = NIGERIAN_STATES.find((s) => s.name === nextState);
+                      if (found) setLga(found.lgas[0]);
+                    }}
+                    disabled={submitting}
+                    className="w-full px-3.5 py-2.5 rounded border border-[#CBD5E1] dark:border-[#30414D] bg-white dark:bg-[#101820] text-sm text-[#102A43] dark:text-[#F2F6F8]"
+                  >
+                    {NIGERIAN_STATES.map((st) => (
+                      <option key={st.name} value={st.name}>
+                        {st.name}
+                      </option>
+                    ))}
+                  </select>
+                  {errors.state && (
+                    <p className="text-xs text-red-700 dark:text-red-300 flex items-center gap-1">
+                      <AlertCircle className="w-3.5 h-3.5" />
+                      {errors.state}
+                    </p>
+                  )}
+                </div>
+
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="reg-lga"
+                    className="block text-sm font-medium text-[#102A43] dark:text-[#F2F6F8]"
+                  >
+                    Local Government Area
+                  </label>
+                  <select
+                    id="reg-lga"
+                    value={lga}
+                    onChange={(e) => setLga(e.target.value)}
+                    disabled={submitting}
+                    className="w-full px-3.5 py-2.5 rounded border border-[#CBD5E1] dark:border-[#30414D] bg-white dark:bg-[#101820] text-sm text-[#102A43] dark:text-[#F2F6F8]"
+                  >
+                    {(NIGERIAN_STATES.find((s) => s.name === stateName) || NIGERIAN_STATES[0]).lgas.map(
+                      (item) => (
+                        <option key={item} value={item}>
+                          {item}
+                        </option>
+                      )
+                    )}
+                  </select>
+                  {errors.lga && (
+                    <p className="text-xs text-red-700 dark:text-red-300 flex items-center gap-1">
+                      <AlertCircle className="w-3.5 h-3.5" />
+                      {errors.lga}
+                    </p>
+                  )}
+                </div>
               </div>
 
               <div className="space-y-1.5">

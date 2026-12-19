@@ -1,6 +1,6 @@
 import test, { beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { authorityReportsApi, adminReportsApi, adminUsersApi, organizationsApi, reportsApi, authApi, categoriesApi, adminStatsApi } from './civicService.js';
+import { authorityReportsApi, adminReportsApi, adminUsersApi, organizationsApi, onboardingApi, reportsApi, authApi, categoriesApi, adminStatsApi, notificationsApi, analyticsApi } from './civicService.js';
 
 // civicService resolves API_BASE_URL as
 //   import.meta.env?.VITE_API_BASE_URL || '/api/v1'
@@ -1503,4 +1503,390 @@ test('adminStatsApi.getFlagCount returns the count field', async () => {
   const count = await adminStatsApi.getFlagCount('tok');
 
   assert.equal(count, 4);
+});
+test('notificationsApi.list GETs /notifications/ with auth header', async () => {
+  await notificationsApi.list({}, 'tok');
+
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, '/api/v1/notifications/');
+  assert.equal(calls[0].options.method, 'GET');
+  assert.equal(calls[0].options.headers.Authorization, 'Bearer tok');
+});
+
+test('notificationsApi.list encodes page and unread params', async () => {
+  await notificationsApi.list({ page: 2, unread: 1 }, 'tok');
+
+  assert.equal(calls[0].url, '/api/v1/notifications/?page=2&unread=1');
+  assert.equal(calls[0].options.method, 'GET');
+});
+
+test('notificationsApi.unreadCount GETs /notifications/unread-count/', async () => {
+  await notificationsApi.unreadCount('tok');
+
+  assert.equal(calls[0].url, '/api/v1/notifications/unread-count/');
+  assert.equal(calls[0].options.method, 'GET');
+  assert.equal(calls[0].options.headers.Authorization, 'Bearer tok');
+});
+
+test('notificationsApi.markRead POSTs /notifications/<id>/read/', async () => {
+  await notificationsApi.markRead(17, 'tok');
+
+  assert.equal(calls[0].url, '/api/v1/notifications/17/read/');
+  assert.equal(calls[0].options.method, 'POST');
+  assert.equal(calls[0].options.headers.Authorization, 'Bearer tok');
+});
+
+test('notificationsApi.markAllRead POSTs /notifications/read-all/', async () => {
+  await notificationsApi.markAllRead('tok');
+
+  assert.equal(calls[0].url, '/api/v1/notifications/read-all/');
+  assert.equal(calls[0].options.method, 'POST');
+  assert.equal(calls[0].options.headers.Authorization, 'Bearer tok');
+});
+
+test('adminReportsApi.assign PATCHes assignment with organization id', async () => {
+  await adminReportsApi.assign(42, 7, 'tok');
+
+  assert.equal(calls[0].url, '/api/v1/admin/reports/42/assignment/');
+  assert.equal(calls[0].options.method, 'PATCH');
+  assert.equal(calls[0].options.headers.Authorization, 'Bearer tok');
+  assert.deepEqual(JSON.parse(calls[0].options.body), { organization: 7 });
+});
+
+test('adminReportsApi.assign sends null to unassign', async () => {
+  await adminReportsApi.assign(42, null, 'tok');
+
+  assert.deepEqual(JSON.parse(calls[0].options.body), { organization: null });
+});
+
+test('adminReportsApi.flags passes status filter with page', async () => {
+  await adminReportsApi.flags('tok', 2, 'pending');
+
+  assert.equal(calls[0].url, '/api/v1/admin/reports/flags/?page=2&status=pending');
+  assert.equal(calls[0].options.method, 'GET');
+});
+
+test('adminReportsApi.flags passes status only when page 1', async () => {
+  await adminReportsApi.flags('tok', 1, 'resolved');
+
+  assert.equal(calls[0].url, '/api/v1/admin/reports/flags/?status=resolved');
+});
+
+test('adminReportsApi.decideFlag PATCHes flag decision payload', async () => {
+  await adminReportsApi.decideFlag(11, { status: 'resolved', note: 'Confirmed.', hide_report: true }, 'tok');
+
+  assert.equal(calls[0].url, '/api/v1/admin/reports/flags/11/');
+  assert.equal(calls[0].options.method, 'PATCH');
+  assert.equal(calls[0].options.headers.Authorization, 'Bearer tok');
+  assert.deepEqual(JSON.parse(calls[0].options.body), {
+    status: 'resolved',
+    note: 'Confirmed.',
+    hide_report: true,
+  });
+});
+
+test('adminReportsApi.setVisibility PATCHes report visibility', async () => {
+  await adminReportsApi.setVisibility(42, { is_hidden: true, note: 'Review.' }, 'tok');
+
+  assert.equal(calls[0].url, '/api/v1/admin/reports/42/visibility/');
+  assert.equal(calls[0].options.method, 'PATCH');
+  assert.deepEqual(JSON.parse(calls[0].options.body), {
+    is_hidden: true,
+    note: 'Review.',
+  });
+});
+
+test('adminReportsApi.moderationHistory GETs encoded params', async () => {
+  await adminReportsApi.moderationHistory({ report_id: 42, page: 2 }, 'tok');
+
+  assert.equal(
+    calls[0].url,
+    '/api/v1/admin/reports/moderation-history/?report_id=42&page=2'
+  );
+  assert.equal(calls[0].options.method, 'GET');
+  assert.equal(calls[0].options.headers.Authorization, 'Bearer tok');
+});
+
+test('adminReportsApi.moderationHistory without params hits bare path', async () => {
+  await adminReportsApi.moderationHistory({}, 'tok');
+
+  assert.equal(calls[0].url, '/api/v1/admin/reports/moderation-history/');
+});
+
+test('categoriesApi.list with includeInactive adds query param', async () => {
+  await categoriesApi.list('tok', { includeInactive: true });
+
+  assert.equal(calls[0].url, '/api/v1/categories/?include_inactive=1');
+  assert.equal(calls[0].options.method, 'GET');
+  assert.equal(calls[0].options.headers.Authorization, 'Bearer tok');
+});
+
+test('categoriesApi.update PATCHes category by id', async () => {
+  await categoriesApi.update(5, { is_active: false, sla_hours: 24 }, 'tok');
+
+  assert.equal(calls[0].url, '/api/v1/categories/5/');
+  assert.equal(calls[0].options.method, 'PATCH');
+  assert.equal(calls[0].options.headers.Authorization, 'Bearer tok');
+  assert.deepEqual(JSON.parse(calls[0].options.body), {
+    is_active: false,
+    sla_hours: 24,
+  });
+});
+
+test('authorityReportsApi.getOrganization GETs /authority/organization/ with bearer token', async () => {
+  await authorityReportsApi.getOrganization('tok');
+
+  assert.equal(calls[0].url, '/api/v1/authority/organization/');
+  assert.equal(calls[0].options.method, 'GET');
+  assert.equal(calls[0].options.headers.Authorization, 'Bearer tok');
+  assert.equal(calls[0].options.credentials, 'include');
+});
+
+test('authorityReportsApi.getOrganization omits Authorization when no token', async () => {
+  await authorityReportsApi.getOrganization();
+
+  assert.equal(calls[0].options.headers.Authorization, undefined);
+});
+
+test('authorityReportsApi.uploadResolutionEvidence POSTs multipart to report path', async () => {
+  const formData = new FormData();
+  formData.append('caption', 'Fix complete');
+  await authorityReportsApi.uploadResolutionEvidence(42, formData, 'tok');
+
+  assert.equal(calls[0].url, '/api/v1/authority/reports/42/resolution-evidence/');
+  assert.equal(calls[0].options.method, 'POST');
+  assert.equal(calls[0].options.body, formData);
+  assert.equal(calls[0].options.headers['Content-Type'], undefined);
+  assert.equal(calls[0].options.headers.Authorization, 'Bearer tok');
+});
+
+test('authorityReportsApi.uploadResolutionEvidence returns parsed response', async () => {
+  global.fetch = async () =>
+    jsonResponse({ id: 9, caption: 'Done', image_url: 'http://x/img.jpg' });
+  const data = await authorityReportsApi.uploadResolutionEvidence(
+    42,
+    new FormData(),
+    'tok',
+  );
+
+  assert.deepEqual(data, { id: 9, caption: 'Done', image_url: 'http://x/img.jpg' });
+});
+
+test('reportsApi.uploadPhotos POSTs multipart without forcing JSON Content-Type', async () => {
+  const formData = new FormData();
+  await reportsApi.uploadPhotos(42, formData, 'tok');
+
+  assert.equal(calls[0].url, '/api/v1/reports/42/photos/');
+  assert.equal(calls[0].options.method, 'POST');
+  assert.equal(calls[0].options.headers['Content-Type'], undefined);
+  assert.equal(calls[0].options.headers.Authorization, 'Bearer tok');
+});
+
+// --- Phase 5: Resident onboarding, password reset, org claims ---
+
+test('authApi.requestPasswordReset POSTs /auth/password-reset/ with email and no auth', async () => {
+  await authApi.requestPasswordReset('amina@example.com');
+
+  assert.equal(calls[0].url, '/api/v1/auth/password-reset/');
+  assert.equal(calls[0].options.method, 'POST');
+  assert.equal(calls[0].options.headers.Authorization, undefined);
+  assert.deepEqual(JSON.parse(calls[0].options.body), { email: 'amina@example.com' });
+});
+
+test('authApi.confirmPasswordReset POSTs /auth/password-reset/confirm/', async () => {
+  const payload = {
+    token: 'raw-token',
+    password: 'NewSecurePass456!',
+    password_confirm: 'NewSecurePass456!',
+  };
+  await authApi.confirmPasswordReset(payload);
+
+  assert.equal(calls[0].url, '/api/v1/auth/password-reset/confirm/');
+  assert.equal(calls[0].options.method, 'POST');
+  assert.equal(calls[0].options.headers.Authorization, undefined);
+  assert.deepEqual(JSON.parse(calls[0].options.body), payload);
+});
+
+test('authApi.changePassword POSTs /auth/change-password/ with bearer token', async () => {
+  const payload = {
+    current_password: 'OldSecurePass123!',
+    new_password: 'NewSecurePass456!',
+    new_password_confirm: 'NewSecurePass456!',
+  };
+  await authApi.changePassword(payload, 'tok');
+
+  assert.equal(calls[0].url, '/api/v1/auth/change-password/');
+  assert.equal(calls[0].options.method, 'POST');
+  assert.equal(calls[0].options.headers.Authorization, 'Bearer tok');
+  assert.deepEqual(JSON.parse(calls[0].options.body), payload);
+});
+
+test('adminUsersApi.assignOrganization PATCHes /admin/users/<id>/organization/', async () => {
+  await adminUsersApi.assignOrganization(42, 7, 'tok');
+
+  assert.equal(calls[0].url, '/api/v1/admin/users/42/organization/');
+  assert.equal(calls[0].options.method, 'PATCH');
+  assert.equal(calls[0].options.headers.Authorization, 'Bearer tok');
+  assert.deepEqual(JSON.parse(calls[0].options.body), { organization: 7 });
+});
+
+test('adminUsersApi.assignOrganization sends null to unassign', async () => {
+  await adminUsersApi.assignOrganization(42, null, 'tok');
+
+  assert.deepEqual(JSON.parse(calls[0].options.body), { organization: null });
+});
+
+test('onboardingApi.approvedOrganizations GETs /organizations/approved/ publicly', async () => {
+  await onboardingApi.approvedOrganizations();
+
+  assert.equal(calls[0].url, '/api/v1/organizations/approved/');
+  assert.equal(calls[0].options.method, 'GET');
+  assert.equal(calls[0].options.headers.Authorization, undefined);
+});
+
+test('onboardingApi.submit POSTs /organizations/onboarding/ with bearer token', async () => {
+  const payload = {
+    mode: 'new',
+    name: 'Ikeja Water Board',
+    code: 'IKW-01',
+    state: 'Lagos State',
+    sectors: ['Water Supply'],
+    contact_email: 'contact@ikw.example.com',
+    contact_phone: '+234-801-234-5678',
+  };
+  await onboardingApi.submit(payload, 'tok');
+
+  assert.equal(calls[0].url, '/api/v1/organizations/onboarding/');
+  assert.equal(calls[0].options.method, 'POST');
+  assert.equal(calls[0].options.headers.Authorization, 'Bearer tok');
+  assert.deepEqual(JSON.parse(calls[0].options.body), payload);
+});
+
+test('onboardingApi.mine GETs /organizations/onboarding/mine/', async () => {
+  await onboardingApi.mine('tok');
+
+  assert.equal(calls[0].url, '/api/v1/organizations/onboarding/mine/');
+  assert.equal(calls[0].options.method, 'GET');
+  assert.equal(calls[0].options.headers.Authorization, 'Bearer tok');
+});
+
+test('onboardingApi.listClaims GETs /admin/organization-claims/ with params', async () => {
+  await onboardingApi.listClaims({ status: 'pending', page_size: 50 }, 'tok');
+
+  const url = calls[0].url;
+  assert.ok(url.startsWith('/api/v1/admin/organization-claims/?'));
+  assert.ok(url.includes('status=pending'));
+  assert.ok(url.includes('page_size=50'));
+  assert.equal(calls[0].options.headers.Authorization, 'Bearer tok');
+});
+
+test('onboardingApi.listClaims GETs base path without params', async () => {
+  await onboardingApi.listClaims({}, 'tok');
+
+  assert.equal(calls[0].url, '/api/v1/admin/organization-claims/');
+});
+
+test('onboardingApi.decideClaim PATCHes /admin/organization-claims/<id>/', async () => {
+  await onboardingApi.decideClaim(5, { status: 'approved' }, 'tok');
+
+  assert.equal(calls[0].url, '/api/v1/admin/organization-claims/5/');
+  assert.equal(calls[0].options.method, 'PATCH');
+  assert.equal(calls[0].options.headers.Authorization, 'Bearer tok');
+  assert.deepEqual(JSON.parse(calls[0].options.body), { status: 'approved' });
+});
+
+test('organizationsApi.updateApproval includes optional reviewer note', async () => {
+  await organizationsApi.updateApproval(7, 'rejected', 'tok', 'Missing documents');
+
+  assert.equal(calls[0].url, '/api/v1/admin/organizations/7/approval/');
+  assert.equal(calls[0].options.method, 'PATCH');
+  assert.deepEqual(JSON.parse(calls[0].options.body), {
+    approval_status: 'rejected',
+    note: 'Missing documents',
+  });
+});
+
+test('reportsApi.mapMarkers GETs /reports/map/ with query params', async () => {
+  await reportsApi.mapMarkers({ state: 'Lagos State', limit: 500 });
+
+  assert.equal(
+    calls[0].url,
+    '/api/v1/reports/map/?state=Lagos+State&limit=500'
+  );
+  assert.equal(calls[0].options.method, 'GET');
+  assert.equal(calls[0].options.headers.Authorization, undefined);
+});
+
+test('reportsApi.mapMarkers without params GETs /reports/map/', async () => {
+  await reportsApi.mapMarkers();
+
+  assert.equal(calls[0].url, '/api/v1/reports/map/');
+});
+
+test('reportsApi.locations GETs /reports/locations/', async () => {
+  await reportsApi.locations();
+
+  assert.equal(calls[0].url, '/api/v1/reports/locations/');
+  assert.equal(calls[0].options.method, 'GET');
+});
+
+
+test('analyticsApi.adminOverview GETs /admin/analytics/ with months param', async () => {
+  await analyticsApi.adminOverview({ months: 12 }, 'admin-tok');
+
+  assert.equal(calls[0].url, '/api/v1/admin/analytics/?months=12');
+  assert.equal(calls[0].options.method, 'GET');
+  assert.equal(calls[0].options.headers.Authorization, 'Bearer admin-tok');
+});
+
+test('analyticsApi.adminOverview without params GETs base path', async () => {
+  await analyticsApi.adminOverview({}, 'admin-tok');
+
+  assert.equal(calls[0].url, '/api/v1/admin/analytics/');
+});
+
+test('analyticsApi.authorityOverview GETs /authority/analytics/', async () => {
+  await analyticsApi.authorityOverview({ months: 3 }, 'auth-tok');
+
+  assert.equal(calls[0].url, '/api/v1/authority/analytics/?months=3');
+  assert.equal(calls[0].options.method, 'GET');
+  assert.equal(calls[0].options.headers.Authorization, 'Bearer auth-tok');
+});
+
+test('analyticsApi.authorityExportCsv requests CSV with auth header and parses filename', async () => {
+  global.fetch = async (url, options) => {
+    calls.push({ url, options });
+    return {
+      ok: true,
+      status: 200,
+      headers: { get: (name) => (name === 'Content-Disposition' ? 'attachment; filename="ORGA-reports.csv"' : null) },
+      blob: async () => ({ size: 2048 }),
+    };
+  };
+
+  const result = await analyticsApi.authorityExportCsv('auth-tok');
+
+  assert.equal(calls[0].url, '/api/v1/authority/analytics/export/');
+  assert.equal(calls[0].options.method, 'GET');
+  assert.equal(calls[0].options.headers.Authorization, 'Bearer auth-tok');
+  assert.equal(calls[0].options.credentials, 'include');
+  assert.equal(result.filename, 'ORGA-reports.csv');
+  assert.equal(result.size, 2048);
+});
+
+test('analyticsApi.adminExportCsv surfaces errors with status', async () => {
+  global.fetch = async (url, options) => {
+    calls.push({ url, options });
+    return {
+      ok: false,
+      status: 403,
+      text: async () => JSON.stringify({ detail: 'Platform administrator role required.' }),
+    };
+  };
+
+  await assert.rejects(
+    () => analyticsApi.adminExportCsv('res-tok'),
+    (err) => err.status === 403 && /administrator role required/.test(err.message)
+  );
+  assert.equal(calls[0].url, '/api/v1/admin/analytics/export/');
 });

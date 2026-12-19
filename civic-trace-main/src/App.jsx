@@ -13,12 +13,15 @@ import { SubmitReportPage } from './pages/public/SubmitReportPage.jsx';
 import { AboutPage } from './pages/public/AboutPage.jsx';
 import { LoginPage } from './pages/public/LoginPage.jsx';
 import { RegisterPage } from './pages/public/RegisterPage.jsx';
+import { ForgotPasswordPage } from './pages/public/ForgotPasswordPage.jsx';
+import { ResetPasswordPage } from './pages/public/ResetPasswordPage.jsx';
 
 import { ResidentDashboardPage } from './pages/resident/ResidentDashboardPage.jsx';
 import { ResidentReportEditPage } from './pages/resident/ResidentReportEditPage.jsx';
 import { ResidentReportsPage } from './pages/resident/ResidentReportsPage.jsx';
 import { ResidentNotificationsPage } from './pages/resident/ResidentNotificationsPage.jsx';
 import { ResidentProfilePage } from './pages/resident/ResidentProfilePage.jsx';
+import { OrganizationOnboardingPage } from './pages/resident/OrganizationOnboardingPage.jsx';
 
 import { AuthorityOverviewPage } from './pages/authority/AuthorityOverviewPage.jsx';
 import { AuthorityQueuePage } from './pages/authority/AuthorityQueuePage.jsx';
@@ -151,6 +154,38 @@ function AppRoutes() {
                       <RegisterPage />
                     </PublicLayout>
                   </AuthRoute>
+                }
+              />
+              <Route
+                path="/forgot-password"
+                element={
+                  <AuthRoute>
+                    <PublicLayout>
+                      <ForgotPasswordPage />
+                    </PublicLayout>
+                  </AuthRoute>
+                }
+              />
+              <Route
+                path="/reset-password"
+                element={
+                  <AuthRoute>
+                    <PublicLayout>
+                      <ResetPasswordPage />
+                    </PublicLayout>
+                  </AuthRoute>
+                }
+              />
+
+              {/* Organization onboarding (residents and authority staff) */}
+              <Route
+                path="/onboarding/organization"
+                element={
+                  <ProtectedRoute
+                    allowedRoles={[USER_ROLES.RESIDENT, USER_ROLES.AUTHORITY]}
+                  >
+                    <OrganizationOnboardingPage />
+                  </ProtectedRoute>
                 }
               />
 

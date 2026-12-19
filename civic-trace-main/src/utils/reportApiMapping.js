@@ -42,6 +42,7 @@ export function mapReportFromApi(apiReport) {
     description: apiReport.description,
     category: apiReport.category_name,
     categorySlug: apiReport.category_slug,
+    slaHours: apiReport.category_sla_hours ?? null,
     status: apiReport.status,
     priority: apiReport.priority,
     state: apiReport.state,
@@ -49,9 +50,13 @@ export function mapReportFromApi(apiReport) {
     location: apiReport.location,
     coordinates: mapCoordinates(apiReport.latitude, apiReport.longitude),
     createdAt: apiReport.created_at,
+    updatedAt: apiReport.updated_at ?? null,
     supporters: apiReport.supporters_count,
     supportedByMe: apiReport.supported_by_me,
     reporterDisplay: apiReport.reporter_display,
+    assignedAgencyId: apiReport.assigned_agency_id ?? null,
+    assignedAgencyName: apiReport.assigned_agency_name ?? null,
+    isHidden: Boolean(apiReport.is_hidden),
     photos: undefined,
     resolutionEvidence: undefined,
   };
@@ -63,6 +68,31 @@ export function mapPhotoFromApi(apiPhoto) {
     url: apiPhoto.image_url,
     caption: apiPhoto.caption,
     uploadedAt: apiPhoto.uploaded_at,
+  };
+}
+
+/**
+ * Map a lightweight marker from GET /api/v1/reports/map/.
+ * Backend ReportMapMarkerSerializer fields: id, reference, title,
+ * category_name, category_slug, status, priority, state, lga, location,
+ * latitude, longitude, supporters_count, created_at. Reporter identity is
+ * never included.
+ */
+export function mapReportMarkerFromApi(apiMarker) {
+  return {
+    id: apiMarker.id,
+    reference: apiMarker.reference,
+    title: apiMarker.title,
+    category: apiMarker.category_name,
+    categorySlug: apiMarker.category_slug,
+    status: apiMarker.status,
+    priority: apiMarker.priority,
+    state: apiMarker.state,
+    lga: apiMarker.lga,
+    location: apiMarker.location,
+    coordinates: mapCoordinates(apiMarker.latitude, apiMarker.longitude),
+    supporters: apiMarker.supporters_count ?? 0,
+    createdAt: apiMarker.created_at,
   };
 }
 
@@ -97,6 +127,7 @@ export function mapReportDetailFromApi(apiReport, reportId) {
     description: apiReport.description,
     category: apiReport.category_name,
     categorySlug: apiReport.category_slug,
+    slaHours: apiReport.category_sla_hours ?? null,
     status: apiReport.status,
     priority: apiReport.priority,
     state: apiReport.state,
@@ -108,14 +139,58 @@ export function mapReportDetailFromApi(apiReport, reportId) {
     supporters: apiReport.supporters_count,
     supportedByMe: apiReport.supported_by_me,
     reporterDisplay: apiReport.reporter_display,
+    assignedAgencyId: apiReport.assigned_agency_id ?? null,
+    assignedAgencyName: apiReport.assigned_agency_name ?? null,
+    isHidden: Boolean(apiReport.is_hidden),
     photos: Array.isArray(apiReport.photos)
       ? apiReport.photos.map(mapPhotoFromApi)
       : [],
+    resolutionPhotos: Array.isArray(apiReport.resolution_photos)
+      ? apiReport.resolution_photos.map(mapPhotoFromApi)
+      : [],
+    statusHistory: Array.isArray(apiReport.status_history)
+      ? apiReport.status_history.map(mapTimelineEntryFromApi)
+      : [],
+  };
+}
+
+/**
+ * Map a public report timeline entry from ReportTimelineEntrySerializer.
+ */
+export function mapTimelineEntryFromApi(apiEntry) {
+  return {
+    previousStatus: apiEntry.previous_status,
+    newStatus: apiEntry.new_status,
+    reason: apiEntry.reason || '',
+    changedAt: apiEntry.changed_at,
+    actorLabel: apiEntry.actor_label || 'System',
+  };
+}
+
+/**
+ * Map an organization from OrganizationSerializer (authority profile).
+ */
+export function mapOrganizationFromApi(apiOrg) {
+  return {
+    id: apiOrg.id,
+    name: apiOrg.name,
+    code: apiOrg.code,
+    state: apiOrg.state || '',
+    sectors: Array.isArray(apiOrg.sectors) ? apiOrg.sectors : [],
+    approvalStatus: apiOrg.approval_status || 'pending',
+    contactEmail: apiOrg.contact_email || '',
+    contactPhone: apiOrg.contact_phone || '',
+    headquarters: apiOrg.headquarters || '',
+    submittedAt: apiOrg.submitted_at || null,
+    createdAt: apiOrg.created_at || null,
+    updatedAt: apiOrg.updated_at || null,
+    authorityCount: apiOrg.authority_count ?? null,
   };
 }
 
 export function mapCategoryFromApi(apiCategory) {
   return {
+    id: apiCategory.id,
     slug: apiCategory.slug,
     name: apiCategory.name,
     description: apiCategory.description,
@@ -248,15 +323,40 @@ export function mapReportActivityFromApi(apiEntry) {
  */
 /**
  * Map a flag from the backend ReportFlagAdminSerializer.
- * Backend fields: id, reference, reason, created_at.
+ * Backend fields: id, report_id, reference, report_title, report_is_hidden,
+ * reason, status, resolution_note, resolved_at, resolved_by_label, created_at.
  * Never exposes flagger or reporter identity.
  */
 export function mapReportFlagFromApi(apiFlag) {
   return {
     id: apiFlag.id,
+    reportId: apiFlag.report_id,
     reference: apiFlag.reference,
+    reportTitle: apiFlag.report_title || '',
+    reportIsHidden: Boolean(apiFlag.report_is_hidden),
     reason: apiFlag.reason,
+    status: apiFlag.status || 'pending',
+    resolutionNote: apiFlag.resolution_note || '',
+    resolvedAt: apiFlag.resolved_at || null,
+    resolvedByLabel: apiFlag.resolved_by_label || null,
     createdAt: apiFlag.created_at,
+  };
+}
+
+/**
+ * Map a moderation audit event from the backend ReportModerationEventSerializer.
+ */
+export function mapModerationEventFromApi(apiEvent) {
+  return {
+    id: apiEvent.id,
+    reportId: apiEvent.report_id,
+    reference: apiEvent.report_reference,
+    reportTitle: apiEvent.report_title,
+    flagId: apiEvent.flag_id ?? null,
+    action: apiEvent.action,
+    note: apiEvent.note || '',
+    actorLabel: apiEvent.actor_label || 'System',
+    createdAt: apiEvent.created_at,
   };
 }
 

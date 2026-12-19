@@ -6,23 +6,55 @@ import {
   CheckCircle2,
   ImagePlus,
   Loader2,
-  MapPin,
   ShieldCheck,
   Trash2,
 } from 'lucide-react';
 import { useAppState } from '../../context/AppStateContext.jsx';
 import { reportsApi, categoriesApi } from '../../services/civicService.js';
-import { BRAND_ASSETS } from '../../data/mockData.js';
 import { NIGERIAN_STATES } from '../../utils/civicConstants.js';
 import { validateReportForm } from '../../utils/reportLogic.js';
+import {
+  validateCoordinateInput,
+} from '../../utils/mapLogic.js';
 import {
   buildReportCreatePayload,
   buildPhotoFormData,
   mapCategoryFromApi,
-  mapReportDetailFromApi,
 } from '../../utils/reportApiMapping.js';
+import { LocationPickerMap } from '../../components/LocationPickerMap.jsx';
+import {
+  MAX_IMAGE_BYTES,
+  compressImageFile,
+  validateImageFile,
+} from '../../utils/imageTools.js';
+import { buildPageSeo } from '../../utils/seo.js';
+import { useDocumentSeo } from '../../hooks/useDocumentSeo.js';
+
+const SUBMIT_SEO = buildPageSeo({
+  title: 'Report a community issue',
+  description:
+    'Submit a civic infrastructure report with a pin location and supporting photos to CivicTrace.',
+  path: '/reports/new',
+});
+
+const MAX_PHOTOS = 4;
+const PHOTO_CROP_ASPECTS = {
+  original: null,
+  '4:3': 4 / 3,
+  '1:1': 1,
+};
+
+function readFileAsDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(new Error('Unable to read image file'));
+    reader.readAsDataURL(file);
+  });
+}
 
 export function SubmitReportPage() {
+  useDocumentSeo(SUBMIT_SEO);
   const { accessToken } = useAppState();
   const fileInputRef = useRef(null);
 
@@ -32,8 +64,12 @@ export function SubmitReportPage() {
   const [stateName, setStateName] = useState('Lagos State');
   const [lga, setLga] = useState('Ikeja');
   const [locationDesc, setLocationDesc] = useState('');
-  const [coordinates, setCoordinates] = useState({ lat: 6.5954, lng: 3.3532 });
+  const [latitude, setLatitude] = useState('');
+  const [longitude, setLongitude] = useState('');
   const [photos, setPhotos] = useState([]);
+  const [photoError, setPhotoError] = useState('');
+  const [photoBusy, setPhotoBusy] = useState(false);
+  const [photoCropMode, setPhotoCropMode] = useState('original');
   const [errors, setErrors] = useState({});
   const [submitError, setSubmitError] = useState(null);
   const [submitting, setSubmitting] = useState(false);
@@ -76,39 +112,100 @@ export function SubmitReportPage() {
     const found = NIGERIAN_STATES.find((s) => s.name === nextState);
     if (found) {
       setLga(found.lgas[0]);
-      setCoordinates(found.center);
     }
-  };
-
-  const handleFileUpload = (e) => {
-    const files = Array.from(e.target.files || []);
-    files.slice(0, 4 - photos.length).forEach((file) => {
-      const reader = new FileReader();
-      reader.onload = () => {
-        setPhotos((prev) => [
-          ...prev,
-          {
-            id: `upload-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-            url: String(reader.result || ''),
-            caption: '',
-            file,
-            uploadStatus: 'pending',
-            uploadError: null,
-          },
-        ]);
-      };
-      reader.readAsDataURL(file);
+    // State changes move the map to that state's centre and clear any stale
+    // pin from the previous state so coordinates stay consistent with location.
+    setLatitude('');
+    setLongitude('');
+    setErrors((prev) => {
+      const next = { ...prev };
+      delete next.latitude;
+      delete next.longitude;
+      delete next.coordinates;
+      delete next.non_field_errors;
+      return next;
     });
   };
 
-  const handleMapClick = (e) => {
-    const rect = e.currentTarget.getBoundingClientRect();
-    const relX = (e.clientX - rect.left) / rect.width;
-    const relY = (e.clientY - rect.top) / rect.height;
-    const base = selectedStateObj.center;
-    const lat = Number((base.lat + (0.5 - relY) * 0.08).toFixed(4));
-    const lng = Number((base.lng + (relX - 0.5) * 0.08).toFixed(4));
-    setCoordinates({ lat, lng });
+  const handleMapPick = (next) => {
+    if (!next) {
+      setLatitude('');
+      setLongitude('');
+    } else {
+      setLatitude(String(next.lat));
+      setLongitude(String(next.lng));
+    }
+    setErrors((prev) => {
+      const next = { ...prev };
+      delete next.latitude;
+      delete next.longitude;
+      delete next.coordinates;
+      delete next.non_field_errors;
+      return next;
+    });
+  };
+
+  const handleFileUpload = async (e) => {
+    const files = Array.from(e.target.files || []);
+    if (e.target) e.target.value = '';
+    if (!files.length) return;
+
+    setPhotoError('');
+    const remaining = Math.max(0, MAX_PHOTOS - photos.length);
+    if (remaining === 0) {
+      setPhotoError(`You can attach up to ${MAX_PHOTOS} photos. Remove one before adding another.`);
+      return;
+    }
+
+    setPhotoBusy(true);
+    const issues = [];
+    const selected = files.slice(0, remaining);
+    if (files.length > selected.length) {
+      issues.push(`Only ${remaining} more photo${remaining === 1 ? '' : 's'} could be added (max ${MAX_PHOTOS}).`);
+    }
+
+    const added = [];
+    const cropAspect = PHOTO_CROP_ASPECTS[photoCropMode] ?? null;
+
+    for (const file of selected) {
+      const label = file.name || 'File';
+      const validationError = validateImageFile(file);
+      if (validationError) {
+        issues.push(`${label}: ${validationError}`);
+        continue;
+      }
+      try {
+        // Resize/compress (and optionally crop) on-device before upload so
+        // low-bandwidth connections send far fewer bytes.
+        const optimized = await compressImageFile(file, {
+          maxDimension: 1600,
+          quality: 0.82,
+          maxBytes: MAX_IMAGE_BYTES,
+          cropAspect,
+        });
+        if (optimized.size > MAX_IMAGE_BYTES) {
+          issues.push(`${label}: image is still larger than 5 MB after optimisation.`);
+          continue;
+        }
+        const url = await readFileAsDataUrl(optimized);
+        added.push({
+          id: `upload-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          url,
+          caption: '',
+          file: optimized,
+          uploadStatus: 'pending',
+          uploadError: null,
+        });
+      } catch {
+        issues.push(`${label}: could not be processed. Try a different image.`);
+      }
+    }
+
+    if (added.length > 0) {
+      setPhotos((prev) => [...prev, ...added].slice(0, MAX_PHOTOS));
+    }
+    if (issues.length > 0) setPhotoError(issues.join(' '));
+    setPhotoBusy(false);
   };
 
   const handleSubmit = async (e) => {
@@ -123,15 +220,20 @@ export function SubmitReportPage() {
       lga,
       location: locationDesc,
     });
+    const coordinateValidation = validateCoordinateInput(latitude, longitude);
 
-    if (!validation.isValid) {
-      setErrors(validation.errors);
+    if (!validation.isValid || !coordinateValidation.isValid) {
+      setErrors({
+        ...validation.errors,
+        ...coordinateValidation.errors,
+      });
       return;
     }
 
     setErrors({});
     setSubmitting(true);
 
+    const resolvedCoordinates = coordinateValidation.coordinates;
     const payload = buildReportCreatePayload({
       title,
       category: categorySlug,
@@ -139,8 +241,8 @@ export function SubmitReportPage() {
       state: stateName,
       lga,
       location: locationDesc,
-      latitude: coordinates.lat,
-      longitude: coordinates.lng,
+      latitude: resolvedCoordinates ? resolvedCoordinates.lat : null,
+      longitude: resolvedCoordinates ? resolvedCoordinates.lng : null,
     });
 
     let createResponse;
@@ -306,7 +408,11 @@ export function SubmitReportPage() {
                 setTitle('');
                 setDescription('');
                 setLocationDesc('');
+                setLatitude('');
+                setLongitude('');
                 setPhotos([]);
+                setPhotoError('');
+                setPhotoCropMode('original');
                 setErrors({});
                 setSubmitError(null);
               }}
@@ -543,34 +649,94 @@ export function SubmitReportPage() {
                   )}
                 </div>
 
-                <div className="space-y-2">
-                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                    <span className="font-medium text-[#102A43] dark:text-[#F2F6F8]">
-                      Click on the map to adjust coordinates
-                    </span>
-                    <span className="font-mono text-[#64748B] dark:text-[#A6B4BF] tabular-nums">
-                      Lat {coordinates.lat.toFixed(4)}° N, Lng {coordinates.lng.toFixed(4)}° E
-                    </span>
-                  </div>
+                <div className="space-y-3">
+                  <LocationPickerMap
+                    latitude={latitude}
+                    longitude={longitude}
+                    onChange={handleMapPick}
+                    center={selectedStateObj.center}
+                    disabled={submitting}
+                    label="Pin report location on the map"
+                  />
 
-                  <button
-                    type="button"
-                    onClick={handleMapClick}
-                    aria-label="Interactive location coordinate selector map"
-                    className="relative w-full h-56 rounded-lg overflow-hidden border border-[#CBD5E1] dark:border-[#30414D] block text-left"
-                  >
-                    <img
-                      src={BRAND_ASSETS.maps.ikeja}
-                      alt="Interactive Nigerian map"
-                      referrerPolicy="no-referrer"
-                      className="w-full h-full object-cover"
-                    />
-                    <span className="absolute inset-0 bg-[#102A43]/15" />
-                    <span className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 bg-[#168C83] text-white px-2.5 py-1 rounded text-xs font-semibold shadow inline-flex items-center gap-1">
-                      <MapPin className="w-3.5 h-3.5" aria-hidden="true" />
-                      Pin ({coordinates.lat.toFixed(3)}, {coordinates.lng.toFixed(3)})
-                    </span>
-                  </button>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <div className="space-y-1.5">
+                      <label
+                        htmlFor="report-latitude"
+                        className="block text-sm font-medium text-[#102A43] dark:text-[#F2F6F8]"
+                      >
+                        Latitude{' '}
+                        <span className="font-normal text-[#64748B] dark:text-[#A6B4BF]">
+                          (optional)
+                        </span>
+                      </label>
+                      <input
+                        id="report-latitude"
+                        type="number"
+                        step="any"
+                        inputMode="decimal"
+                        value={latitude}
+                        onChange={(e) => setLatitude(e.target.value)}
+                        disabled={submitting}
+                        placeholder="e.g. 6.5954"
+                        aria-invalid={Boolean(errors.latitude || errors.coordinates)}
+                        className="w-full px-3.5 py-2.5 rounded border border-[#CBD5E1] dark:border-[#30414D] bg-white dark:bg-[#101820] text-sm text-[#102A43] dark:text-[#F2F6F8]"
+                      />
+                      {errors.latitude && (
+                        <p className="text-xs text-red-700 dark:text-red-300 flex items-center gap-1">
+                          <AlertCircle className="w-3.5 h-3.5" aria-hidden="true" />
+                          {errors.latitude}
+                        </p>
+                      )}
+                    </div>
+                    <div className="space-y-1.5">
+                      <label
+                        htmlFor="report-longitude"
+                        className="block text-sm font-medium text-[#102A43] dark:text-[#F2F6F8]"
+                      >
+                        Longitude{' '}
+                        <span className="font-normal text-[#64748B] dark:text-[#A6B4BF]">
+                          (optional)
+                        </span>
+                      </label>
+                      <input
+                        id="report-longitude"
+                        type="number"
+                        step="any"
+                        inputMode="decimal"
+                        value={longitude}
+                        onChange={(e) => setLongitude(e.target.value)}
+                        disabled={submitting}
+                        placeholder="e.g. 3.3532"
+                        aria-invalid={Boolean(errors.longitude || errors.coordinates)}
+                        className="w-full px-3.5 py-2.5 rounded border border-[#CBD5E1] dark:border-[#30414D] bg-white dark:bg-[#101820] text-sm text-[#102A43] dark:text-[#F2F6F8]"
+                      />
+                      {errors.longitude && (
+                        <p className="text-xs text-red-700 dark:text-red-300 flex items-center gap-1">
+                          <AlertCircle className="w-3.5 h-3.5" aria-hidden="true" />
+                          {errors.longitude}
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                  {(errors.coordinates || errors.non_field_errors) && (
+                    <p
+                      role="alert"
+                      className="text-xs text-red-700 dark:text-red-300 flex items-start gap-1"
+                    >
+                      <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" aria-hidden="true" />
+                      <span>
+                        {errors.coordinates ||
+                          (Array.isArray(errors.non_field_errors)
+                            ? errors.non_field_errors.join(' ')
+                            : errors.non_field_errors)}
+                      </span>
+                    </p>
+                  )}
+                  <p className="text-xs text-[#64748B] dark:text-[#A6B4BF]">
+                    Coordinates are optional. Adding a pin helps residents locate the issue
+                    accurately and displays the report on the public map.
+                  </p>
                 </div>
               </section>
 
@@ -583,31 +749,75 @@ export function SubmitReportPage() {
                   <span className="text-xs text-[#64748B] dark:text-[#A6B4BF]">Optional (up to 4)</span>
                 </div>
 
-                <input
-                  ref={fileInputRef}
-                  type="file"
-                  accept="image/jpeg,image/png,image/webp"
-                  multiple
-                  onChange={handleFileUpload}
-                  className="sr-only"
-                  aria-label="Upload supporting photographs"
-                />
-                <button
-                  type="button"
-                  onClick={() => fileInputRef.current?.click()}
-                  className="w-full block border border-dashed border-[#CBD5E1] dark:border-[#30414D] rounded-lg p-6 text-center cursor-pointer hover:bg-[#F5F7F8] dark:hover:bg-[#101820] transition-colors"
-                >
-                  <ImagePlus
-                    className="w-7 h-7 mx-auto text-[#168C83] dark:text-[#35B8A9] mb-2"
-                    aria-hidden="true"
+                <div className="space-y-3">
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    accept="image/jpeg,image/png,image/webp"
+                    multiple
+                    onChange={handleFileUpload}
+                    disabled={photoBusy}
+                    className="sr-only"
+                    aria-label="Upload supporting photographs"
                   />
-                  <span className="block text-sm font-medium text-[#102A43] dark:text-[#F2F6F8]">
-                    Select photos from your device
-                  </span>
-                  <span className="block text-xs text-[#64748B] dark:text-[#A6B4BF] mt-0.5">
-                    JPEG, PNG, or WebP images (max 5 MB each)
-                  </span>
-                </button>
+                  <button
+                    type="button"
+                    onClick={() => fileInputRef.current?.click()}
+                    disabled={photoBusy}
+                    aria-busy={photoBusy}
+                    className="w-full block border border-dashed border-[#CBD5E1] dark:border-[#30414D] rounded-lg p-6 text-center cursor-pointer hover:bg-[#F5F7F8] dark:hover:bg-[#101820] transition-colors disabled:opacity-60 disabled:cursor-wait"
+                  >
+                    {photoBusy ? (
+                      <Loader2
+                        className="w-7 h-7 mx-auto text-[#168C83] dark:text-[#35B8A9] mb-2 animate-spin"
+                        aria-hidden="true"
+                      />
+                    ) : (
+                      <ImagePlus
+                        className="w-7 h-7 mx-auto text-[#168C83] dark:text-[#35B8A9] mb-2"
+                        aria-hidden="true"
+                      />
+                    )}
+                    <span className="block text-sm font-medium text-[#102A43] dark:text-[#F2F6F8]">
+                      {photoBusy ? 'Optimising photos on your device…' : 'Select photos from your device'}
+                    </span>
+                    <span className="block text-xs text-[#64748B] dark:text-[#A6B4BF] mt-0.5">
+                      JPEG, PNG, or WebP images (max 5 MB each)
+                    </span>
+                  </button>
+
+                  <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 rounded border border-[#E2E8F0] dark:border-[#30414D] bg-[#F5F7F8] dark:bg-[#101820] px-3 py-2.5">
+                    <label
+                      htmlFor="photo-crop-mode"
+                      className="text-xs font-medium text-[#263746] dark:text-[#A6B4BF]"
+                    >
+                      Photo framing for new uploads
+                    </label>
+                    <select
+                      id="photo-crop-mode"
+                      value={photoCropMode}
+                      onChange={(e) => setPhotoCropMode(e.target.value)}
+                      disabled={photoBusy}
+                      className="px-2.5 py-1.5 rounded border border-[#CBD5E1] dark:border-[#30414D] bg-white dark:bg-[#192630] text-xs text-[#102A43] dark:text-[#F2F6F8] disabled:opacity-50"
+                    >
+                      <option value="original">Keep original framing</option>
+                      <option value="4:3">Crop to 4:3</option>
+                      <option value="1:1">Crop to square (1:1)</option>
+                    </select>
+                  </div>
+                  <p className="text-[11px] text-[#64748B] dark:text-[#A6B4BF]">
+                    Photos are resized, compressed, and centred to your chosen framing on your
+                    device before upload to save mobile data.
+                  </p>
+                  {photoError && (
+                    <p
+                      role="alert"
+                      className="text-xs text-red-700 dark:text-red-300 leading-relaxed"
+                    >
+                      {photoError}
+                    </p>
+                  )}
+                </div>
 
                 {photos.length > 0 && (
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
@@ -661,11 +871,19 @@ export function SubmitReportPage() {
                 </Link>
                 <button
                   type="submit"
-                  disabled={submitting}
+                  disabled={submitting || photoBusy}
                   className="px-6 py-2.5 rounded bg-[#168C83] hover:bg-[#12716A] dark:bg-[#35B8A9] dark:text-[#101820] text-white text-sm font-semibold inline-flex items-center gap-2 disabled:opacity-60"
                 >
-                  {submitting ? <Loader2 className="w-4 h-4 animate-spin" /> : null}
-                  <span>{submitting ? 'Submitting report…' : 'Submit report'}</span>
+                  {submitting || photoBusy ? (
+                    <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+                  ) : null}
+                  <span>
+                    {submitting
+                      ? 'Submitting report…'
+                      : photoBusy
+                      ? 'Optimising photos…'
+                      : 'Submit report'}
+                  </span>
                 </button>
               </div>
             </form>

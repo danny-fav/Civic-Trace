@@ -1,10 +1,31 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Plus, Tag, Loader2, AlertCircle, RefreshCw } from 'lucide-react';
+import {
+  Plus,
+  Tag,
+  Loader2,
+  AlertCircle,
+  Pencil,
+  Power,
+  PowerOff,
+  Check,
+  X,
+} from 'lucide-react';
 import { DashboardLayout } from '../../components/DashboardLayout.jsx';
 import { useAppState } from '../../context/AppStateContext.jsx';
 import { categoriesApi } from '../../services/civicService.js';
 import { mapCategoryFromApi } from '../../utils/reportApiMapping.js';
 import { EmptyState, ErrorBanner } from '../../components/StateFeedback.jsx';
+
+function extractErrorMessage(err, fallback) {
+  if (err.status === 400 && err.data) {
+    const messages = Object.values(err.data).flat();
+    if (messages.length > 0) return messages.join(' ');
+  }
+  if (err.status === 403) return 'Platform administrator role required.';
+  if (err.status === 404) return 'This category could not be found.';
+  if (err.status === 401) return 'Your session has expired. Please sign in again.';
+  return err.message || fallback;
+}
 
 export function AdminCategoriesPage() {
   const { accessToken } = useAppState();
@@ -12,6 +33,7 @@ export function AdminCategoriesPage() {
   const [categories, setCategories] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
+  const [actionError, setActionError] = useState(null);
 
   const [label, setLabel] = useState('');
   const [description, setDescription] = useState('');
@@ -19,6 +41,18 @@ export function AdminCategoriesPage() {
   const [leadAgency, setLeadAgency] = useState('');
   const [formError, setFormError] = useState('');
   const [submitting, setSubmitting] = useState(false);
+
+  // Inline edit state.
+  const [editingId, setEditingId] = useState(null);
+  const [editForm, setEditForm] = useState({
+    name: '',
+    description: '',
+    slaHours: '48',
+    leadAgency: '',
+  });
+  const [editError, setEditError] = useState('');
+  const [savingEdit, setSavingEdit] = useState(false);
+  const [togglingId, setTogglingId] = useState(null);
 
   const fetchCategories = useCallback(async () => {
     if (!accessToken) {
@@ -30,7 +64,9 @@ export function AdminCategoriesPage() {
     setLoading(true);
     setError(null);
     try {
-      const data = await categoriesApi.list(accessToken);
+      const data = await categoriesApi.list(accessToken, {
+        includeInactive: true,
+      });
       const mapped = Array.isArray(data) ? data.map(mapCategoryFromApi) : [];
       setCategories(mapped);
     } catch (err) {
@@ -79,26 +115,110 @@ export function AdminCategoriesPage() {
       };
       const created = await categoriesApi.create(payload, accessToken);
       const mapped = mapCategoryFromApi(created);
-      setCategories((prev) => [...prev, mapped]);
+      setCategories((prev) =>
+        [...prev, mapped].sort((a, b) => a.name.localeCompare(b.name))
+      );
       setLabel('');
       setDescription('');
       setSlaHours('48');
       setLeadAgency('');
     } catch (err) {
-      if (err.status === 400 && err.data) {
-        const messages = Object.values(err.data).flat();
-        setFormError(messages.join(' ') || 'Validation failed. Please check your entries.');
-      } else if (err.status === 403) {
-        setFormError('Platform administrator role required.');
-      } else if (err.status === 401) {
-        setFormError('Your session has expired. Please sign in again.');
-      } else {
-        setFormError(err.message || 'Unable to create category.');
-      }
+      setFormError(extractErrorMessage(err, 'Unable to create category.'));
     } finally {
       setSubmitting(false);
     }
   };
+
+  const startEdit = (cat) => {
+    setEditingId(cat.id);
+    setEditForm({
+      name: cat.name || '',
+      description: cat.description || '',
+      slaHours: String(cat.slaHours ?? ''),
+      leadAgency: cat.leadAgency || '',
+    });
+    setEditError('');
+    setActionError(null);
+  };
+
+  const cancelEdit = () => {
+    setEditingId(null);
+    setEditError('');
+  };
+
+  const handleSaveEdit = async (e, cat) => {
+    e.preventDefault();
+    setEditError('');
+
+    const cleanName = editForm.name.trim();
+    const cleanDescription = editForm.description.trim();
+    const cleanLeadAgency = editForm.leadAgency.trim();
+    const sla = Number(editForm.slaHours);
+
+    if (cleanName.length < 3) {
+      setEditError('Enter a category name of at least 3 characters.');
+      return;
+    }
+    if (cleanDescription.length < 10) {
+      setEditError('Enter a brief scope description (at least 10 characters).');
+      return;
+    }
+    if (!Number.isInteger(sla) || sla < 6 || sla > 720) {
+      setEditError('SLA must be an integer between 6 and 720 hours.');
+      return;
+    }
+
+    setSavingEdit(true);
+    try {
+      const updated = await categoriesApi.update(
+        cat.id,
+        {
+          name: cleanName,
+          description: cleanDescription,
+          sla_hours: sla,
+          lead_agency: cleanLeadAgency,
+        },
+        accessToken
+      );
+      const mapped = { ...mapCategoryFromApi(updated) };
+      setCategories((prev) =>
+        prev
+          .map((item) => (item.id === cat.id ? { ...item, ...mapped } : item))
+          .sort((a, b) => a.name.localeCompare(b.name))
+      );
+      setEditingId(null);
+    } catch (err) {
+      setEditError(extractErrorMessage(err, 'Unable to update category.'));
+    } finally {
+      setSavingEdit(false);
+    }
+  };
+
+  const handleToggleActive = async (cat) => {
+    setActionError(null);
+    setTogglingId(cat.id);
+    try {
+      const updated = await categoriesApi.update(
+        cat.id,
+        { is_active: !cat.isActive },
+        accessToken
+      );
+      const mapped = mapCategoryFromApi(updated);
+      setCategories((prev) =>
+        prev.map((item) =>
+          item.id === cat.id ? { ...item, ...mapped } : item
+        )
+      );
+    } catch (err) {
+      setActionError(
+        extractErrorMessage(err, 'Unable to update category status.')
+      );
+    } finally {
+      setTogglingId(null);
+    }
+  };
+
+  const activeCount = categories.filter((c) => c.isActive).length;
 
   return (
     <DashboardLayout
@@ -108,6 +228,21 @@ export function AdminCategoriesPage() {
     >
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
         <div className="lg:col-span-8 space-y-3">
+          {!loading && !error && categories.length > 0 && (
+            <p className="text-xs text-[#64748B] dark:text-[#A6B4BF]">
+              {activeCount} active · {categories.length - activeCount} inactive
+            </p>
+          )}
+
+          {actionError && (
+            <div
+              role="alert"
+              className="text-sm text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-800 rounded-lg px-4 py-3"
+            >
+              {actionError}
+            </div>
+          )}
+
           {loading ? (
             <div className="h-48 flex items-center justify-center">
               <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-[#168C83] dark:border-[#35B8A9]" />
@@ -120,35 +255,242 @@ export function AdminCategoriesPage() {
             />
           ) : categories.length === 0 ? (
             <EmptyState
-              title="No active categories"
+              title="No categories yet"
               description="No categories have been created yet. Use the form to add the first category."
             />
           ) : (
-            <div className="divide-y divide-[#E2E8F0] dark:divide-[#30414D]">
-              {categories.map((cat) => (
-                <div
-                  key={cat.slug}
-                  className="p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4"
-                >
-                  <div className="space-y-1">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <Tag className="w-4 h-4 text-[#168C83] dark:text-[#35B8A9]" aria-hidden="true" />
-                      <h2 className="text-sm font-semibold text-[#102A43] dark:text-[#F2F6F8]">
-                        {cat.name}
-                      </h2>
-                      <span
-                        className="px-2 py-0.5 rounded text-[11px] font-semibold border bg-emerald-50 text-emerald-800 border-emerald-200 dark:bg-emerald-950/60 dark:text-emerald-200 dark:border-emerald-800"
+            <div className="bg-white dark:bg-[#192630] border border-[#E2E8F0] dark:border-[#30414D] rounded-lg divide-y divide-[#E2E8F0] dark:divide-[#30414D]">
+              {categories.map((cat) => {
+                const isEditing = editingId === cat.id;
+                const isToggling = togglingId === cat.id;
+                return (
+                  <div key={cat.id ?? cat.slug} className="p-5 space-y-3">
+                    {isEditing ? (
+                      <form
+                        onSubmit={(e) => handleSaveEdit(e, cat)}
+                        className="space-y-3"
                       >
-                        Active
-                      </span>
-                    </div>
-                    <p className="text-xs text-[#263746] dark:text-[#A6B4BF]">{cat.description}</p>
-                    <p className="text-xs text-[#64748B] dark:text-[#A6B4BF] tabular-nums">
-                      SLA target: {cat.slaHours}h · Lead: {cat.leadAgency || '—'}
-                    </p>
+                        <div className="space-y-1">
+                          <label
+                            htmlFor={`edit-cat-name-${cat.id}`}
+                            className="block text-xs font-medium text-[#102A43] dark:text-[#F2F6F8]"
+                          >
+                            Category label
+                          </label>
+                          <input
+                            id={`edit-cat-name-${cat.id}`}
+                            type="text"
+                            value={editForm.name}
+                            onChange={(e) =>
+                              setEditForm((prev) => ({
+                                ...prev,
+                                name: e.target.value,
+                              }))
+                            }
+                            disabled={savingEdit}
+                            className="w-full px-3 py-2 rounded border border-[#CBD5E1] dark:border-[#30414D] bg-[#F5F7F8] dark:bg-[#101820] text-sm text-[#102A43] dark:text-[#F2F6F8] disabled:opacity-50"
+                          />
+                        </div>
+
+                        <div className="space-y-1">
+                          <label
+                            htmlFor={`edit-cat-desc-${cat.id}`}
+                            className="block text-xs font-medium text-[#102A43] dark:text-[#F2F6F8]"
+                          >
+                            Scope description
+                          </label>
+                          <textarea
+                            id={`edit-cat-desc-${cat.id}`}
+                            rows={2}
+                            value={editForm.description}
+                            onChange={(e) =>
+                              setEditForm((prev) => ({
+                                ...prev,
+                                description: e.target.value,
+                              }))
+                            }
+                            disabled={savingEdit}
+                            className="w-full px-3 py-2 rounded border border-[#CBD5E1] dark:border-[#30414D] bg-[#F5F7F8] dark:bg-[#101820] text-sm text-[#102A43] dark:text-[#F2F6F8] disabled:opacity-50"
+                          />
+                        </div>
+
+                        <div className="grid grid-cols-2 gap-2">
+                          <div className="space-y-1">
+                            <label
+                              htmlFor={`edit-cat-sla-${cat.id}`}
+                              className="block text-xs font-medium text-[#102A43] dark:text-[#F2F6F8]"
+                            >
+                              SLA (hours)
+                            </label>
+                            <input
+                              id={`edit-cat-sla-${cat.id}`}
+                              type="number"
+                              min="6"
+                              max="720"
+                              value={editForm.slaHours}
+                              onChange={(e) =>
+                                setEditForm((prev) => ({
+                                  ...prev,
+                                  slaHours: e.target.value,
+                                }))
+                              }
+                              disabled={savingEdit}
+                              className="w-full px-3 py-2 rounded border border-[#CBD5E1] dark:border-[#30414D] bg-[#F5F7F8] dark:bg-[#101820] text-sm text-[#102A43] dark:text-[#F2F6F8] disabled:opacity-50"
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            <label
+                              htmlFor={`edit-cat-agency-${cat.id}`}
+                              className="block text-xs font-medium text-[#102A43] dark:text-[#F2F6F8]"
+                            >
+                              Lead agency
+                            </label>
+                            <input
+                              id={`edit-cat-agency-${cat.id}`}
+                              type="text"
+                              value={editForm.leadAgency}
+                              onChange={(e) =>
+                                setEditForm((prev) => ({
+                                  ...prev,
+                                  leadAgency: e.target.value,
+                                }))
+                              }
+                              disabled={savingEdit}
+                              className="w-full px-3 py-2 rounded border border-[#CBD5E1] dark:border-[#30414D] bg-[#F5F7F8] dark:bg-[#101820] text-sm text-[#102A43] dark:text-[#F2F6F8] disabled:opacity-50"
+                            />
+                          </div>
+                        </div>
+
+                        {editError && (
+                          <p className="text-xs text-red-700 dark:text-red-300 flex items-center gap-1">
+                            <AlertCircle
+                              className="w-3.5 h-3.5"
+                              aria-hidden="true"
+                            />
+                            {editError}
+                          </p>
+                        )}
+
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="submit"
+                            disabled={savingEdit}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded bg-[#168C83] hover:bg-[#12716A] dark:bg-[#35B8A9] dark:text-[#101820] text-white text-xs font-semibold disabled:opacity-60 disabled:cursor-not-allowed"
+                          >
+                            {savingEdit ? (
+                              <Loader2
+                                className="w-3.5 h-3.5 animate-spin"
+                                aria-hidden="true"
+                              />
+                            ) : (
+                              <Check
+                                className="w-3.5 h-3.5"
+                                aria-hidden="true"
+                              />
+                            )}
+                            <span>{savingEdit ? 'Saving…' : 'Save changes'}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={cancelEdit}
+                            disabled={savingEdit}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded border border-[#CBD5E1] dark:border-[#30414D] text-xs font-medium text-[#263746] dark:text-[#A6B4BF] disabled:opacity-60"
+                          >
+                            <X className="w-3.5 h-3.5" aria-hidden="true" />
+                            <span>Cancel</span>
+                          </button>
+                        </div>
+                      </form>
+                    ) : (
+                      <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4">
+                        <div className="space-y-1 min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <Tag
+                              className={`w-4 h-4 ${
+                                cat.isActive
+                                  ? 'text-[#168C83] dark:text-[#35B8A9]'
+                                  : 'text-[#94A3B8] dark:text-[#64748B]'
+                              }`}
+                              aria-hidden="true"
+                            />
+                            <h2
+                              className={`text-sm font-semibold ${
+                                cat.isActive
+                                  ? 'text-[#102A43] dark:text-[#F2F6F8]'
+                                  : 'text-[#64748B] dark:text-[#A6B4BF]'
+                              }`}
+                            >
+                              {cat.name}
+                            </h2>
+                            <span
+                              className={`px-2 py-0.5 rounded text-[11px] font-semibold border ${
+                                cat.isActive
+                                  ? 'bg-emerald-50 text-emerald-800 border-emerald-200 dark:bg-emerald-950/60 dark:text-emerald-200 dark:border-emerald-800'
+                                  : 'bg-slate-100 text-slate-700 border-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:border-slate-600'
+                              }`}
+                            >
+                              {cat.isActive ? 'Active' : 'Inactive'}
+                            </span>
+                          </div>
+                          <p className="text-xs text-[#263746] dark:text-[#A6B4BF] break-words">
+                            {cat.description}
+                          </p>
+                          <p className="text-xs text-[#64748B] dark:text-[#A6B4BF] tabular-nums">
+                            SLA target: {cat.slaHours}h · Lead:{' '}
+                            {cat.leadAgency || '—'}
+                          </p>
+                        </div>
+
+                        <div className="flex items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => startEdit(cat)}
+                            disabled={savingEdit || togglingId !== null}
+                            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded border border-[#CBD5E1] dark:border-[#30414D] text-xs font-medium text-[#102A43] dark:text-[#F2F6F8] hover:border-[#168C83] dark:hover:border-[#35B8A9] disabled:opacity-50 disabled:cursor-not-allowed"
+                          >
+                            <Pencil className="w-3.5 h-3.5" aria-hidden="true" />
+                            <span>Edit</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleToggleActive(cat)}
+                            disabled={isToggling || savingEdit}
+                            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded border text-xs font-medium disabled:opacity-50 disabled:cursor-not-allowed ${
+                              cat.isActive
+                                ? 'border-[#CBD5E1] dark:border-[#30414D] text-[#263746] dark:text-[#A6B4BF] hover:border-amber-400 hover:text-amber-700 dark:hover:text-amber-300'
+                                : 'border-[#168C83]/40 dark:border-[#35B8A9]/40 text-[#168C83] dark:text-[#35B8A9] hover:bg-[#168C83]/5 dark:hover:bg-[#35B8A9]/10'
+                            }`}
+                          >
+                            {isToggling ? (
+                              <Loader2
+                                className="w-3.5 h-3.5 animate-spin"
+                                aria-hidden="true"
+                              />
+                            ) : cat.isActive ? (
+                              <PowerOff
+                                className="w-3.5 h-3.5"
+                                aria-hidden="true"
+                              />
+                            ) : (
+                              <Power
+                                className="w-3.5 h-3.5"
+                                aria-hidden="true"
+                              />
+                            )}
+                            <span>
+                              {isToggling
+                                ? 'Updating…'
+                                : cat.isActive
+                                  ? 'Deactivate'
+                                  : 'Activate'}
+                            </span>
+                          </button>
+                        </div>
+                      </div>
+                    )}
                   </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>

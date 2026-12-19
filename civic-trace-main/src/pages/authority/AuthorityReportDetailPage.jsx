@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useLocation, useNavigate, useParams } from 'react-router-dom';
 import {
   ArrowLeft,
@@ -6,16 +6,26 @@ import {
   CheckCircle2,
   ExternalLink,
   FileText,
+  ImagePlus,
+  Loader2,
   MapPin,
   ThumbsUp,
+  X,
 } from 'lucide-react';
 import { DashboardLayout } from '../../components/DashboardLayout.jsx';
 import { StatusBadge } from '../../components/StatusBadge.jsx';
 import { SafeImage } from '../../components/SafeImage.jsx';
+import { SlaBadge } from '../../components/SlaBadge.jsx';
+import { ReportTimeline } from '../../components/ReportTimeline.jsx';
 import { EmptyState, ErrorBanner, LoadingSkeleton } from '../../components/StateFeedback.jsx';
 import { useAppState } from '../../context/AppStateContext.jsx';
 import { authorityReportsApi, reportsApi } from '../../services/civicService.js';
-import { mapReportDetailFromApi } from '../../utils/reportApiMapping.js';
+import { mapPhotoFromApi, mapReportDetailFromApi } from '../../utils/reportApiMapping.js';
+import {
+  MAX_IMAGE_BYTES,
+  compressImageFile,
+  validateImageFile,
+} from '../../utils/imageTools.js';
 
 // Authority status transitions — must mirror the backend matrix exactly
 // (core/serializers.py REPORT_STATUS_TRANSITIONS). Resolved/Rejected have no
@@ -58,6 +68,22 @@ export function AuthorityReportDetailPage() {
   const [formError, setFormError] = useState(null); // { message, isAuth?, stale? }
   const [submitting, setSubmitting] = useState(false);
   const [successMessage, setSuccessMessage] = useState('');
+
+  // --- Resolution evidence upload state ---
+  const fileInputRef = useRef(null);
+  const [evidenceFile, setEvidenceFile] = useState(null);
+  const [evidencePreview, setEvidencePreview] = useState('');
+  const [evidenceBusy, setEvidenceBusy] = useState(false);
+  const [evidenceCaption, setEvidenceCaption] = useState('');
+  const [evidenceUploading, setEvidenceUploading] = useState(false);
+  const [evidenceError, setEvidenceError] = useState(null);
+  const [evidenceSuccess, setEvidenceSuccess] = useState('');
+
+  useEffect(() => {
+    return () => {
+      if (evidencePreview) URL.revokeObjectURL(evidencePreview);
+    };
+  }, [evidencePreview]);
 
   const fetchReport = useCallback(async () => {
     if (!Number.isInteger(reportId) || reportId < 1) {
@@ -176,6 +202,124 @@ export function AuthorityReportDetailPage() {
     fetchReport();
   };
 
+  const clearEvidenceFile = () => {
+    setEvidenceFile(null);
+    setEvidencePreview('');
+    setEvidenceError(null);
+    if (fileInputRef.current) fileInputRef.current.value = '';
+  };
+
+  const handleEvidenceFileChange = async (e) => {
+    const file = e.target.files?.[0] || null;
+    if (e.target) e.target.value = '';
+    setEvidenceError(null);
+    setEvidenceSuccess('');
+    if (!file) {
+      setEvidenceFile(null);
+      setEvidencePreview('');
+      return;
+    }
+    const validationError = validateImageFile(file);
+    if (validationError) {
+      setEvidenceError(validationError);
+      setEvidenceFile(null);
+      setEvidencePreview('');
+      return;
+    }
+
+    setEvidenceBusy(true);
+    try {
+      // Compress closure evidence on-device before upload to reduce mobile
+      // data usage and keep the upload within the server's 5 MB cap.
+      const optimized = await compressImageFile(file, {
+        maxDimension: 1600,
+        quality: 0.82,
+        maxBytes: MAX_IMAGE_BYTES,
+      });
+      if (optimized.size > MAX_IMAGE_BYTES) {
+        setEvidenceError('Image must be 5 MB or smaller.');
+        setEvidenceFile(null);
+        setEvidencePreview('');
+        return;
+      }
+      setEvidenceFile(optimized);
+      setEvidencePreview(URL.createObjectURL(optimized));
+    } catch {
+      setEvidenceError('Unable to process that image. Try a different photo.');
+      setEvidenceFile(null);
+      setEvidencePreview('');
+    } finally {
+      setEvidenceBusy(false);
+    }
+  };
+
+  const handleEvidenceUpload = async (e) => {
+    e.preventDefault();
+    if (!evidenceFile || evidenceUploading || evidenceBusy || !report) return;
+
+    setEvidenceError(null);
+    setEvidenceSuccess('');
+    setEvidenceUploading(true);
+
+    try {
+      const formData = new FormData();
+      formData.append('image', evidenceFile);
+      const trimmedCaption = evidenceCaption.trim();
+      if (trimmedCaption) formData.append('caption', trimmedCaption);
+
+      const created = await authorityReportsApi.uploadResolutionEvidence(
+        reportId,
+        formData,
+        accessToken
+      );
+      const mappedPhoto = mapPhotoFromApi(created);
+      setReport((prev) =>
+        prev
+          ? {
+              ...prev,
+              resolutionPhotos: [mappedPhoto, ...(prev.resolutionPhotos || [])],
+            }
+          : prev
+      );
+      setEvidenceFile(null);
+      setEvidencePreview('');
+      setEvidenceCaption('');
+      if (fileInputRef.current) fileInputRef.current.value = '';
+      setEvidenceSuccess(
+        'Resolution evidence uploaded and published to the public timeline.'
+      );
+      setTimeout(() => setEvidenceSuccess(''), 4000);
+    } catch (err) {
+      const status = err && err.status;
+      if (status === 400) {
+        const imageMsg =
+          err.data && Array.isArray(err.data.image) && err.data.image[0];
+        setEvidenceError(
+          imageMsg ||
+            (err.data && err.data.detail) ||
+            err.message ||
+            'The evidence upload was rejected.'
+        );
+      } else if (status === 401) {
+        setEvidenceError(
+          'Your sign-in session has expired. Please sign in again to upload evidence.'
+        );
+      } else if (status === 403) {
+        setEvidenceError(
+          'You do not have permission to upload evidence for this report.'
+        );
+      } else if (status === 404) {
+        setEvidenceError('This report could not be found.');
+      } else {
+        setEvidenceError(
+          'Unable to upload evidence right now. Please check your connection and try again.'
+        );
+      }
+    } finally {
+      setEvidenceUploading(false);
+    }
+  };
+
   if (loading) {
     return (
       <DashboardLayout roleScope="authority">
@@ -262,6 +406,7 @@ export function AuthorityReportDetailPage() {
                   {report.reference}
                 </span>
                 <span className="text-[#64748B] dark:text-[#A6B4BF]">· {report.priority} priority</span>
+                <SlaBadge report={report} size="md" />
               </div>
               <span className="text-xs text-[#64748B] dark:text-[#A6B4BF]">
                 Reported by {report.reporterDisplay || 'Resident'}
@@ -331,23 +476,194 @@ export function AuthorityReportDetailPage() {
             )}
           </section>
 
-          {/* A per-report timeline is not embedded in the detail response;
-              organization-wide status changes live on the Activity page. */}
-          <section className="bg-white dark:bg-[#192630] border border-[#E2E8F0] dark:border-[#30414D] rounded-lg p-6 space-y-2">
-            <h2 className="text-base font-semibold text-[#102A43] dark:text-[#F2F6F8]">
-              Update history
-            </h2>
-            <p className="text-sm text-[#64748B] dark:text-[#A6B4BF]">
-              A detailed per-report timeline is not shown on this page; the current status is
-              displayed above. Organization-wide status changes for your agency are available on the{' '}
+          {/* Resolution evidence */}
+          <section className="bg-white dark:bg-[#192630] border border-[#E2E8F0] dark:border-[#30414D] rounded-lg p-6 space-y-4">
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-base font-semibold text-[#102A43] dark:text-[#F2F6F8]">
+                Resolution evidence
+              </h2>
+              <span className="text-xs text-[#64748B] dark:text-[#A6B4BF] tabular-nums">
+                {report.resolutionPhotos.length}/4 photos
+              </span>
+            </div>
+
+            {report.resolutionPhotos.length === 0 ? (
+              <p className="text-sm text-[#64748B] dark:text-[#A6B4BF]">
+                No resolution evidence has been uploaded yet.
+              </p>
+            ) : (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                {report.resolutionPhotos.map((photo) => (
+                  <figure
+                    key={photo.id}
+                    className="rounded-lg overflow-hidden border border-[#E2E8F0] dark:border-[#30414D] bg-[#F5F7F8] dark:bg-[#101820]"
+                  >
+                    <SafeImage
+                      src={photo.url}
+                      alt={photo.caption || 'Resolution evidence'}
+                      fallbackLabel="Resolution evidence"
+                      className="w-full h-44 object-cover"
+                    />
+                    {photo.caption && (
+                      <figcaption className="p-3 text-xs text-[#263746] dark:text-[#A6B4BF]">
+                        {photo.caption}
+                      </figcaption>
+                    )}
+                  </figure>
+                ))}
+              </div>
+            )}
+
+            {report.status === 'Resolved' ? (
+              report.resolutionPhotos.length >= 4 ? (
+                <p className="text-xs text-[#64748B] dark:text-[#A6B4BF] border-t border-[#E2E8F0] dark:border-[#30414D] pt-3">
+                  Maximum of 4 resolution evidence photos reached for this report.
+                </p>
+              ) : (
+                <form
+                  onSubmit={handleEvidenceUpload}
+                  className="space-y-3 border-t border-[#E2E8F0] dark:border-[#30414D] pt-4"
+                >
+                  <p className="text-xs text-[#64748B] dark:text-[#A6B4BF]">
+                    Publish photos of the completed work. Uploaded evidence appears
+                    on the public resolution timeline.
+                  </p>
+
+                  <div className="space-y-1">
+                    <label
+                      htmlFor="evidence-caption"
+                      className="block text-xs font-medium text-[#102A43] dark:text-[#F2F6F8]"
+                    >
+                      Caption (optional)
+                    </label>
+                    <input
+                      id="evidence-caption"
+                      type="text"
+                      maxLength={255}
+                      value={evidenceCaption}
+                      onChange={(e) => setEvidenceCaption(e.target.value)}
+                      disabled={evidenceUploading || evidenceBusy}
+                      placeholder="e.g. Pothole patched and road reopened"
+                      className="w-full px-3 py-2 rounded border border-[#CBD5E1] dark:border-[#30414D] bg-[#F5F7F8] dark:bg-[#101820] text-xs text-[#102A43] dark:text-[#F2F6F8] disabled:opacity-50"
+                    />
+                  </div>
+
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    accept="image/jpeg,image/png,image/webp"
+                    onChange={handleEvidenceFileChange}
+                    className="sr-only"
+                    aria-label="Choose resolution evidence photo"
+                  />
+
+                  {evidencePreview ? (
+                    <div className="relative rounded-lg overflow-hidden border border-[#E2E8F0] dark:border-[#30414D] w-full max-w-xs">
+                      <img
+                        src={evidencePreview}
+                        alt="Selected resolution evidence preview"
+                        className="w-full h-36 object-cover"
+                      />
+                      <button
+                        type="button"
+                        onClick={clearEvidenceFile}
+                        disabled={evidenceUploading || evidenceBusy}
+                        aria-label="Remove selected photo"
+                        className="absolute top-1 right-1 p-1 rounded bg-white/90 dark:bg-[#192630]/90 text-red-700 dark:text-red-300 disabled:opacity-50"
+                      >
+                        <X className="w-3.5 h-3.5" aria-hidden="true" />
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => fileInputRef.current?.click()}
+                      disabled={evidenceUploading || evidenceBusy}
+                      aria-busy={evidenceBusy || undefined}
+                      className="w-full border border-dashed border-[#CBD5E1] dark:border-[#30414D] rounded-lg p-4 text-center hover:bg-[#F5F7F8] dark:hover:bg-[#101820] transition-colors disabled:opacity-50"
+                    >
+                      {evidenceBusy ? (
+                        <Loader2
+                          className="w-5 h-5 mx-auto text-[#168C83] dark:text-[#35B8A9] mb-1 animate-spin"
+                          aria-hidden="true"
+                        />
+                      ) : (
+                        <ImagePlus
+                          className="w-5 h-5 mx-auto text-[#168C83] dark:text-[#35B8A9] mb-1"
+                          aria-hidden="true"
+                        />
+                      )}
+                      <span className="block text-xs font-medium text-[#102A43] dark:text-[#F2F6F8]">
+                        {evidenceBusy ? 'Optimising photo on your device…' : 'Choose a closure photo'}
+                      </span>
+                      <span className="block text-[11px] text-[#64748B] dark:text-[#A6B4BF] mt-0.5">
+                        JPEG, PNG, or WebP (max 5 MB; resized automatically)
+                      </span>
+                    </button>
+                  )}
+
+                  {evidenceError && (
+                    <p
+                      role="alert"
+                      className="text-xs text-red-700 dark:text-red-300 leading-relaxed"
+                    >
+                      {evidenceError}
+                    </p>
+                  )}
+                  {evidenceSuccess && (
+                    <p
+                      role="status"
+                      className="text-xs text-emerald-700 dark:text-emerald-300 leading-relaxed"
+                    >
+                      {evidenceSuccess}
+                    </p>
+                  )}
+
+                  <button
+                    type="submit"
+                    disabled={!evidenceFile || evidenceUploading || evidenceBusy}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded bg-[#168C83] hover:bg-[#12716A] dark:bg-[#35B8A9] dark:text-[#101820] text-white text-xs font-semibold disabled:opacity-50 disabled:cursor-not-allowed"
+                  >
+                    {evidenceUploading || evidenceBusy ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                    ) : (
+                      <ImagePlus className="w-3.5 h-3.5" aria-hidden="true" />
+                    )}
+                    <span>
+                      {evidenceBusy
+                        ? 'Optimising…'
+                        : evidenceUploading
+                        ? 'Uploading…'
+                        : 'Publish evidence'}
+                    </span>
+                  </button>
+                </form>
+              )
+            ) : (
+              <p className="text-xs text-[#64748B] dark:text-[#A6B4BF] border-t border-[#E2E8F0] dark:border-[#30414D] pt-3">
+                Resolution evidence can be uploaded after this report is marked{' '}
+                <span className="font-semibold">Resolved</span>.
+                {report.status === 'In Progress'
+                  ? ' Publish the "Resolved" update in Status management first.'
+                  : ''}
+              </p>
+            )}
+          </section>
+
+          {/* Per-report timeline */}
+          <section className="bg-white dark:bg-[#192630] border border-[#E2E8F0] dark:border-[#30414D] rounded-lg p-6 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="text-base font-semibold text-[#102A43] dark:text-[#F2F6F8]">
+                Report timeline
+              </h2>
               <Link
                 to="/authority/activity"
-                className="font-semibold text-[#168C83] dark:text-[#35B8A9] hover:underline"
+                className="text-xs font-semibold text-[#168C83] dark:text-[#35B8A9] hover:underline"
               >
-                Authority Activity
-              </Link>{' '}
-              page.
-            </p>
+                Organization activity
+              </Link>
+            </div>
+            <ReportTimeline report={report} />
           </section>
         </div>
 

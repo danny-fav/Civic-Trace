@@ -5,16 +5,17 @@
   "type": "module",
   "scripts": {
     "dev": "vite --port=3000 --host",
-    "start": "NODE_ENV=production vite preview --port=3000 --host=0.0.0.0",
+    "start": "vite preview --port=3000 --host=0.0.0.0",
     "build": "vite build",
     "preview": "vite preview --port=3000 --host=0.0.0.0",
-    "test": "node --test src/utils/*.test.js",
-    "clean": "rm -rf dist",
+    "test": "node --test src/utils/*.test.js src/services/*.test.js",
+    "clean": "node -e \"fs.rmSync('dist',{recursive:true,force:true})\"",
     "lint": "node scripts/check-syntax.js"
   },
   "dependencies": {
     "@tailwindcss/vite": "^4.3.3",
     "@vitejs/plugin-react": "^6.1.1",
+    "leaflet": "^1.9.4",
     "lucide-react": "^0.546.0",
     "motion": "^12.23.24",
     "react": "^19.0.1",

@@ -10,7 +10,7 @@ import { ConfirmDialog } from '../../components/ConfirmDialog.jsx';
 import { DashboardLayout } from '../../components/DashboardLayout.jsx';
 import { EmptyState, ErrorBanner, LoadingSkeleton } from '../../components/StateFeedback.jsx';
 import { useAppState } from '../../context/AppStateContext.jsx';
-import { organizationsApi } from '../../services/civicService.js';
+import { onboardingApi, organizationsApi } from '../../services/civicService.js';
 
 export function AdminOrganizationsPage() {
   const { accessToken } = useAppState();
@@ -37,6 +37,20 @@ export function AdminOrganizationsPage() {
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [confirmTarget, setConfirmTarget] = useState(null);
   const [confirmAction, setConfirmAction] = useState(null); // 'approve' | 'reject'
+
+  const [orgDetails, setOrgDetails] = useState({});
+  const [detailLoadingId, setDetailLoadingId] = useState(null);
+  const [detailError, setDetailError] = useState(null);
+
+  const [claims, setClaims] = useState([]);
+  const [claimsLoading, setClaimsLoading] = useState(true);
+  const [claimsError, setClaimsError] = useState(null);
+  const [claimsFilter, setClaimsFilter] = useState('pending');
+  const [claimActionError, setClaimActionError] = useState(null);
+  const [claimSuccess, setClaimSuccess] = useState(null);
+  const [claimConfirmOpen, setClaimConfirmOpen] = useState(false);
+  const [claimConfirmTarget, setClaimConfirmTarget] = useState(null);
+  const [claimConfirmAction, setClaimConfirmAction] = useState(null); // 'approve' | 'reject'
 
   const requestSeq = useRef(0);
 
@@ -96,11 +110,54 @@ export function AdminOrganizationsPage() {
     }
   }, [accessToken, search, approvalFilter, orgsPage.page]);
 
-  const handleDetailToggle = useCallback((orgId) => {
+  const handleDetailToggle = useCallback(async (orgId) => {
     setOrgActionError(null);
     setOrgSuccess(null);
-    setExpandedOrgId(expandedOrgId === orgId ? null : orgId);
-  }, [expandedOrgId]);
+    setDetailError(null);
+    if (expandedOrgId === orgId) {
+      setExpandedOrgId(null);
+      return;
+    }
+    setExpandedOrgId(orgId);
+    if (orgDetails[orgId]) {
+      return;
+    }
+    setDetailLoadingId(orgId);
+    try {
+      const data = await organizationsApi.getDetail(orgId, accessToken);
+      setOrgDetails((prev) => ({ ...prev, [orgId]: data }));
+    } catch (err) {
+      setDetailError(
+        err.message || 'Unable to load organization details and authority staff.'
+      );
+    } finally {
+      setDetailLoadingId(null);
+    }
+  }, [expandedOrgId, orgDetails, accessToken]);
+
+  const fetchClaims = useCallback(async () => {
+    if (!accessToken) {
+      setClaimsLoading(false);
+      return;
+    }
+    setClaimsLoading(true);
+    setClaimsError(null);
+    try {
+      const params = { page_size: 50 };
+      if (claimsFilter) params.status = claimsFilter;
+      const data = await onboardingApi.listClaims(params, accessToken);
+      setClaims(Array.isArray(data?.results) ? data.results : []);
+    } catch (err) {
+      setClaimsError(err.message || 'Unable to load organization claims.');
+      setClaims([]);
+    } finally {
+      setClaimsLoading(false);
+    }
+  }, [accessToken, claimsFilter]);
+
+  useEffect(() => {
+    fetchClaims();
+  }, [fetchClaims]);
 
   const handleEditStart = useCallback((org) => {
     setOrgActionError(null);
@@ -142,6 +199,9 @@ export function AdminOrganizationsPage() {
           o.id === orgId ? { ...o, ...updated } : o
         ),
       }));
+      setOrgDetails((prev) =>
+        prev[orgId] ? { ...prev, [orgId]: { ...prev[orgId], ...updated } } : prev
+      );
 
       setOrgSuccess('Organization details updated successfully.');
       setExpandedOrgId(orgId);
@@ -201,6 +261,9 @@ export function AdminOrganizationsPage() {
           o.id === orgId ? { ...o, ...updated } : o
         ),
       }));
+      setOrgDetails((prev) =>
+        prev[orgId] ? { ...prev, [orgId]: { ...prev[orgId], ...updated } } : prev
+      );
 
       setOrgSuccess(
         `Organization ${nextStatus === 'approved' ? 'approved' : 'rejected'} successfully.`
@@ -232,6 +295,62 @@ export function AdminOrganizationsPage() {
     setConfirmOpen(false);
     setConfirmTarget(null);
     setConfirmAction(null);
+  }, []);
+
+  const handleClaimDecisionClick = useCallback((claim, action) => {
+    setClaimActionError(null);
+    setClaimSuccess(null);
+    setClaimConfirmTarget(claim);
+    setClaimConfirmAction(action);
+    setClaimConfirmOpen(true);
+  }, []);
+
+  const handleClaimConfirm = useCallback(async () => {
+    if (!claimConfirmTarget || !claimConfirmAction || !accessToken) {
+      setClaimConfirmOpen(false);
+      setClaimConfirmTarget(null);
+      setClaimConfirmAction(null);
+      return;
+    }
+    const claimId = claimConfirmTarget.id;
+    const status = claimConfirmAction === 'approve' ? 'approved' : 'rejected';
+    setClaimActionError(null);
+    try {
+      await onboardingApi.decideClaim(claimId, { status }, accessToken);
+      setClaimSuccess(
+        `Claim for ${claimConfirmTarget.organization_name} ${
+          status === 'approved' ? 'approved' : 'rejected'
+        } successfully.`
+      );
+      fetchClaims();
+      if (status === 'approved') {
+        fetchOrgs();
+      }
+    } catch (err) {
+      let message;
+      if (err.status === 400) {
+        message = err.data?.detail || 'Claim decision failed. Please try again.';
+      } else if (err.status === 403) {
+        message = 'Platform administrator role required.';
+      } else if (err.status === 404) {
+        message = 'This claim request no longer exists.';
+      } else if (err.status === 401) {
+        message = 'Your session has expired. Please sign in again.';
+      } else {
+        message = 'Claim decision failed. Please try again.';
+      }
+      setClaimActionError(message);
+    } finally {
+      setClaimConfirmOpen(false);
+      setClaimConfirmTarget(null);
+      setClaimConfirmAction(null);
+    }
+  }, [accessToken, claimConfirmTarget, claimConfirmAction, fetchClaims, fetchOrgs]);
+
+  const handleClaimCancel = useCallback(() => {
+    setClaimConfirmOpen(false);
+    setClaimConfirmTarget(null);
+    setClaimConfirmAction(null);
   }, []);
 
   useEffect(() => {
@@ -354,6 +473,138 @@ export function AdminOrganizationsPage() {
           <option value="rejected">Rejected</option>
         </select>
       </section>
+
+      <section className="bg-white dark:bg-[#192630] border border-[#E2E8F0] dark:border-[#30414D] rounded-lg p-4 sm:p-5 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div>
+            <h2 className="text-base font-semibold text-[#102A43] dark:text-[#F2F6F8]">
+              Organization access claims
+            </h2>
+            <p className="text-xs text-[#64748B] dark:text-[#A6B4BF] mt-0.5">
+              Review staff access requests for approved organizations. Approval assigns the
+              organization and promotes resident accounts to authority staff.
+            </p>
+          </div>
+          <select
+            value={claimsFilter}
+            onChange={(e) => setClaimsFilter(e.target.value)}
+            aria-label="Filter organization claims by status"
+            className="px-3 py-2 rounded border border-[#CBD5E1] dark:border-[#30414D] bg-[#F5F7F8] dark:bg-[#101820] text-sm text-[#102A43] dark:text-[#F2F6F8]"
+          >
+            <option value="pending">Pending claims</option>
+            <option value="">All claims</option>
+            <option value="approved">Approved</option>
+            <option value="rejected">Rejected</option>
+          </select>
+        </div>
+
+        {claimSuccess ? (
+          <div
+            role="status"
+            className="p-3 rounded bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800 text-sm text-emerald-800 dark:text-emerald-200 flex items-center justify-between gap-3"
+          >
+            <span>{claimSuccess}</span>
+            <button
+              type="button"
+              onClick={() => setClaimSuccess(null)}
+              className="text-xs font-semibold underline"
+            >
+              Dismiss
+            </button>
+          </div>
+        ) : null}
+
+        {claimActionError ? (
+          <ErrorBanner
+            title="Claim action failed"
+            message={claimActionError}
+            onRetry={() => setClaimActionError(null)}
+          />
+        ) : null}
+
+        {claimsError ? (
+          <ErrorBanner
+            title="Unable to load organization claims"
+            message={claimsError}
+            onRetry={fetchClaims}
+          />
+        ) : claimsLoading ? (
+          <LoadingSkeleton rows={2} />
+        ) : claims.length === 0 ? (
+          <p className="text-sm text-[#64748B] dark:text-[#A6B4BF]">
+            No {claimsFilter ? claimsFilter : ''} organization claims to review.
+          </p>
+        ) : (
+          <div className="space-y-2">
+            {claims.map((claim) => (
+              <div
+                key={claim.id}
+                className="p-3.5 rounded border border-[#E2E8F0] dark:border-[#30414D] bg-[#F5F7F8] dark:bg-[#101820] flex flex-col lg:flex-row lg:items-center justify-between gap-3"
+              >
+                <div className="space-y-1 min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <p className="text-sm font-semibold text-[#102A43] dark:text-[#F2F6F8]">
+                      {claim.user_name}
+                    </p>
+                    <span
+                      className={`px-2 py-0.5 rounded border text-[10px] font-semibold uppercase ${
+                        statusVariant[claim.status] || statusVariant.pending
+                      }`}
+                    >
+                      {statusLabel[claim.status] || claim.status}
+                    </span>
+                  </div>
+                  <p className="text-xs text-[#64748B] dark:text-[#A6B4BF]">
+                    {claim.user_email} ({claim.user_role}) wants to join{' '}
+                    <span className="font-semibold text-[#102A43] dark:text-[#F2F6F8]">
+                      {claim.organization_name}
+                    </span>{' '}
+                    ({claim.organization_code}, {claim.organization_state})
+                  </p>
+                  {claim.message && (
+                    <p className="text-xs text-[#263746] dark:text-[#A6B4BF]">
+                      Message: {claim.message}
+                    </p>
+                  )}
+                  {claim.decision_note && (
+                    <p className="text-xs text-[#263746] dark:text-[#A6B4BF]">
+                      Reviewer note: {claim.decision_note}
+                    </p>
+                  )}
+                </div>
+                {claim.status === 'pending' && (
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => handleClaimDecisionClick(claim, 'approve')}
+                      aria-label={`Approve claim from ${claim.user_name}`}
+                      className="px-3.5 py-2 rounded bg-[#168C83] hover:bg-[#12716A] dark:bg-[#35B8A9] dark:text-[#101820] text-white text-xs font-semibold transition-colors"
+                    >
+                      Approve claim
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleClaimDecisionClick(claim, 'reject')}
+                      aria-label={`Reject claim from ${claim.user_name}`}
+                      className="px-3.5 py-2 rounded border border-red-300 dark:border-red-800 text-red-700 dark:text-red-300 hover:bg-red-50 dark:hover:bg-red-950/40 text-xs font-semibold transition-colors"
+                    >
+                      Reject claim
+                    </button>
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+
+      {detailError ? (
+        <ErrorBanner
+          title="Unable to load organization detail"
+          message={detailError}
+          onRetry={() => setDetailError(null)}
+        />
+      ) : null}
 
       {orgsLoading ? (
         <div className="h-64 flex items-center justify-center">
@@ -503,11 +754,44 @@ export function AdminOrganizationsPage() {
                       </div>
                     </div>
 
+                    <div className="mt-4 grid grid-cols-1 md:grid-cols-2 gap-4">
+                      <div>
+                        <p className="text-xs font-semibold text-[#64748B] dark:text-[#94A3B8] uppercase tracking-wider mb-1">
+                          Requested by
+                        </p>
+                        <p className="text-sm text-[#263746] dark:text-[#A6B4BF]">
+                          {orgDetails[org.id]?.submitted_by_name
+                            ? `${orgDetails[org.id].submitted_by_name} (${orgDetails[org.id].submitted_by_email})`
+                            : orgDetails[org.id]
+                              ? 'Not provided'
+                              : org.submitted_by_name || 'Not provided'}
+                        </p>
+                      </div>
+                      <div>
+                        <p className="text-xs font-semibold text-[#64748B] dark:text-[#94A3B8] uppercase tracking-wider mb-1">
+                          Review decision
+                        </p>
+                        <p className="text-sm text-[#263746] dark:text-[#A6B4BF]">
+                          {orgDetails[org.id]?.reviewed_by_name
+                            ? `Reviewed by ${orgDetails[org.id].reviewed_by_name}`
+                            : 'Not reviewed yet'}
+                          {orgDetails[org.id]?.review_note
+                            ? ` - ${orgDetails[org.id].review_note}`
+                            : ''}
+                        </p>
+                      </div>
+                    </div>
+
                     <div className="mt-4">
                       <p className="text-xs font-semibold text-[#64748B] dark:text-[#94A3B8] uppercase tracking-wider mb-2">Authority staff</p>
+                      {detailLoadingId === org.id ? (
+                        <p className="text-xs text-[#64748B] dark:text-[#A6B4BF]">
+                          Loading authority staff...
+                        </p>
+                      ) : (
                       <div className="space-y-2">
-                        {org.authority_users && org.authority_users.length > 0 ? (
-                          org.authority_users.map((user) => (
+                        {(orgDetails[org.id]?.authority_users || org.authority_users || []).length > 0 ? (
+                          (orgDetails[org.id]?.authority_users || org.authority_users).map((user) => (
                             <div
                               key={user.id}
                               className="flex items-center justify-between gap-3 p-2 rounded border border-[#E2E8F0] dark:border-[#30414D] bg-white dark:bg-[#101820]"
@@ -531,6 +815,7 @@ export function AdminOrganizationsPage() {
                           <p className="text-sm text-[#64748B] dark:text-[#A6B4BF]">No authority staff assigned.</p>
                         )}
                       </div>
+                      )}
                     </div>
 
                     {editingOrgId === org.id && (
@@ -682,6 +967,24 @@ export function AdminOrganizationsPage() {
             destructive={confirmAction === 'reject'}
             onConfirm={handleConfirm}
             onCancel={handleCancel}
+          />
+
+          <ConfirmDialog
+            open={claimConfirmOpen}
+            title={
+              claimConfirmAction === 'approve'
+                ? `Approve claim from "${claimConfirmTarget?.user_name}"`
+                : `Reject claim from "${claimConfirmTarget?.user_name}"`
+            }
+            message={
+              claimConfirmAction === 'approve'
+                ? `Assign ${claimConfirmTarget?.user_name} to ${claimConfirmTarget?.organization_name} as authority staff? Resident accounts will be promoted to authority staff.`
+                : `Reject ${claimConfirmTarget?.user_name}'s request to join ${claimConfirmTarget?.organization_name}? The claimant's role and organization will not change.`
+            }
+            confirmLabel={claimConfirmAction === 'approve' ? 'Approve claim' : 'Reject claim'}
+            destructive={claimConfirmAction === 'reject'}
+            onConfirm={handleClaimConfirm}
+            onCancel={handleClaimCancel}
           />
         </>
       )}

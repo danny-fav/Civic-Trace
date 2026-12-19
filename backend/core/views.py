@@ -4,12 +4,20 @@ Stage 3 implements only the health endpoint. Stage 4D adds authentication
 endpoints. Stage 4E.1 adds report and category endpoints.
 """
 
+import hashlib
+import logging
+import secrets
 import time
+from datetime import timedelta
+
+from decimal import Decimal, InvalidOperation
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError
-from django.db import IntegrityError, OperationalError, transaction
-from django.db.models import F, Q
+from django.core.mail import send_mail
+from django.http import HttpResponse
+from django.db import IntegrityError, OperationalError, connection, transaction
+from django.db.models import Count, F, Q
 from django.middleware.csrf import get_token
 from django.utils import timezone
 from django.views.decorators.csrf import csrf_protect
@@ -22,29 +30,59 @@ from rest_framework_simplejwt.tokens import RefreshToken
 
 from core.models import (
     Category,
+    MODERATION_ACTION_FLAG_DISMISSED,
+    MODERATION_ACTION_FLAG_RESOLVED,
+    MODERATION_ACTION_REPORT_HIDDEN,
+    MODERATION_ACTION_REPORT_RESTORED,
+    Notification,
     Organization,
+    OrganizationClaimRequest,
+    PasswordResetToken,
     Report,
     ReportComment,
     ReportCounter,
     ReportFlag,
+    ReportModerationEvent,
     ReportPhoto,
+    ReportResolutionPhoto,
+    REPORT_FLAG_STATUS_DISMISSED,
+    REPORT_FLAG_STATUS_PENDING,
+    REPORT_FLAG_STATUS_RESOLVED,
     ReportStatusHistory,
     ReportSupport,
     User,
+    UserOrganizationHistory,
+    assign_user_organization,
     change_user_role,
+    create_notification,
     deactivate_user,
     reactivate_user,
 )
+from core.analytics import build_analytics, build_reports_csv
 from core.permissions import IsAuthority, IsPlatformAdmin, IsReportReporter, IsResident
 from core.serializers import (
+    AdminOrganizationSerializer,
     AdminUserDetailSerializer,
     AdminUserListSerializer,
+    AdminUserOrganizationUpdateSerializer,
     AdminUserProfileUpdateSerializer,
     CategorySerializer,
+    CategoryUpdateSerializer,
+    ChangePasswordSerializer,
     MAX_PHOTOS_PER_REPORT,
+    MAX_RESOLUTION_PHOTOS_PER_REPORT,
+    NotificationSerializer,
     OrganizationApprovalSerializer,
+    OrganizationClaimCreateSerializer,
+    OrganizationClaimDecisionSerializer,
+    OrganizationClaimSerializer,
+    OrganizationRequestCreateSerializer,
+    OrganizationRequestStatusSerializer,
     OrganizationSerializer,
     OrganizationUpdateSerializer,
+    PasswordResetConfirmSerializer,
+    PasswordResetRequestSerializer,
+    PublicOrganizationSerializer,
     ReportAssignmentSerializer,
     ReportCommentCreateSerializer,
     ReportCommentSerializer,
@@ -53,12 +91,19 @@ from core.serializers import (
     ReportEditSerializer,
     ReportFlagAdminSerializer,
     ReportFlagCreateSerializer,
+    ReportFlagDecisionSerializer,
     ReportListSerializer,
+    ReportMapMarkerSerializer,
+    ReportModerationEventSerializer,
     ReportPhotoSerializer,
     ReportPhotoUploadSerializer,
+    ReportResolutionPhotoSerializer,
+    ReportResolutionPhotoUploadSerializer,
     ReportStatusUpdateSerializer,
     ReportStatusHistorySerializer,
+    ReportVisibilitySerializer,
     StatusUpdateConflictError,
+    UserOrganizationHistorySerializer,
     UserProfileUpdateSerializer,
     UserRoleHistorySerializer,
     UserSerializer,
@@ -70,6 +115,9 @@ class SequenceExhaustedError(Exception):
     """Raised when the yearly reference sequence is exhausted (0001-9999)."""
 
 
+logger = logging.getLogger("civictrace.core")
+
+
 class LoginRateThrottle(AnonRateThrottle):
     """Throttle for login attempts: 5 per minute per client IP."""
     rate = "5/min"
@@ -78,6 +126,30 @@ class LoginRateThrottle(AnonRateThrottle):
 class RegistrationRateThrottle(AnonRateThrottle):
     """Throttle for registration attempts: 5 per hour per client IP."""
     rate = "5/hour"
+
+
+class PasswordResetRateThrottle(AnonRateThrottle):
+    """Throttle for password-reset requests: 5 per hour per client IP."""
+
+    rate = "5/hour"
+
+
+class PasswordResetConfirmRateThrottle(AnonRateThrottle):
+    """Throttle for password-reset confirmations: 10 per minute per client IP."""
+
+    rate = "10/min"
+
+
+class ChangePasswordRateThrottle(UserRateThrottle):
+    """Throttle for authenticated password changes: 5 per minute per user."""
+
+    rate = "5/min"
+
+
+class OrganizationOnboardingRateThrottle(UserRateThrottle):
+    """Throttle for organization onboarding/claim submissions."""
+
+    rate = "10/hour"
 
 
 class CommentCreateRateThrottle(UserRateThrottle):
@@ -103,6 +175,37 @@ class SupportRateThrottle(UserRateThrottle):
 class FlagRateThrottle(UserRateThrottle):
     """Throttle for flag creation: 5 per minute per authenticated user."""
     rate = "5/min"
+
+
+class MediaUploadRateThrottle(UserRateThrottle):
+    """Throttle for photo/evidence uploads: 60 per hour per authenticated user.
+
+    Only POST requests are throttled; read endpoints are never throttled.
+    Complements per-report photo count limits and serializer file-size/type
+    validation to contain storage abuse.
+    """
+
+    rate = "60/hour"
+
+    def allow_request(self, request, view):
+        if request.method != "POST":
+            return True
+        return super().allow_request(request, view)
+
+
+class ReportCreateRateThrottle(UserRateThrottle):
+    """Throttle for report submission: 10 per hour per authenticated resident.
+
+    Only POST (report creation) is throttled; public report listing, search,
+    and map queries are never throttled.
+    """
+
+    rate = "10/hour"
+
+    def allow_request(self, request, view):
+        if request.method != "POST":
+            return True
+        return super().allow_request(request, view)
 
 
 def _is_reference_uniqueness_violation(exc):
@@ -210,12 +313,46 @@ def allocate_reference_and_create_report(validated_data, reporter):
 @api_view(["GET"])
 @permission_classes([AllowAny])
 def health(request):
-    """Health check endpoint.
+    """Liveness check endpoint.
 
-    Returns a small JSON response confirming the backend is running.
-    No authentication required. No sensitive configuration exposed.
+    Returns a small JSON response confirming the backend process is running.
+    No authentication required. No sensitive configuration exposed. Does not
+    touch the database, so it stays fast for uptime probes during DB failover.
     """
     return Response({"status": "ok", "service": "civictrace-backend"})
+
+
+def _database_ready():
+    """Return True when a trivial query succeeds against the default DB."""
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT 1")
+            cursor.fetchone()
+        return True
+    except Exception:
+        logger.exception("readiness_database_check_failed")
+        return False
+
+
+@api_view(["GET"])
+@permission_classes([AllowAny])
+def health_ready(request):
+    """Readiness check endpoint (database connectivity included).
+
+    GET /api/v1/health/ready/
+    Returns 200 with ``checks.database == "ok"`` when the database responds,
+    otherwise 503 with ``status == "error"`` and no sensitive details.
+    """
+    database_ok = _database_ready()
+    payload = {
+        "status": "ok" if database_ok else "error",
+        "service": "civictrace-backend",
+        "checks": {"database": "ok" if database_ok else "error"},
+    }
+    return Response(
+        payload,
+        status=status.HTTP_200_OK if database_ok else status.HTTP_503_SERVICE_UNAVAILABLE,
+    )
 
 
 @api_view(["GET"])
@@ -387,6 +524,177 @@ def logout(request):
     return response
 
 
+def _blacklist_outstanding_refresh_tokens(user):
+    """Blacklist every outstanding refresh token for a user."""
+    from rest_framework_simplejwt.token_blacklist.models import (
+        BlacklistedToken,
+        OutstandingToken,
+    )
+
+    for outstanding in OutstandingToken.objects.filter(user=user):
+        BlacklistedToken.objects.get_or_create(token=outstanding)
+
+
+def _issue_password_reset_token(user):
+    """Create a single active hashed reset token and return the raw token."""
+    raw_token = secrets.token_urlsafe(32)
+    token_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+    now = timezone.now()
+    try:
+        ttl_minutes = int(settings.PASSWORD_RESET_TIMEOUT_MINUTES)
+    except (AttributeError, TypeError, ValueError):
+        ttl_minutes = 30
+    expires_at = now + timedelta(minutes=ttl_minutes)
+
+    # Only the newest reset link remains valid for a user.
+    PasswordResetToken.objects.filter(user=user, used_at__isnull=True).update(
+        used_at=now
+    )
+    PasswordResetToken.objects.create(
+        user=user,
+        token_hash=token_hash,
+        expires_at=expires_at,
+    )
+    return raw_token
+
+
+def _send_password_reset_email(user, raw_token):
+    """Send the reset link over the configured email backend (best effort)."""
+    frontend = getattr(settings, "FRONTEND_URL", "http://localhost:5173").rstrip("/")
+    reset_url = f"{frontend}/reset-password?token={raw_token}"
+    ttl_minutes = getattr(settings, "PASSWORD_RESET_TIMEOUT_MINUTES", 30)
+    display_name = user.name or "there"
+    subject = "Reset your CivicTrace password"
+    body = (
+        f"Hello {display_name},\n\n"
+        "We received a request to reset your CivicTrace password. "
+        "Open the link below to choose a new password:\n\n"
+        f"{reset_url}\n\n"
+        f"This link expires in {ttl_minutes} minutes and can be used once. "
+        "If you did not request a password reset, you can ignore this email.\n\n"
+        "CivicTrace"
+    )
+    try:
+        send_mail(
+            subject,
+            body,
+            settings.DEFAULT_FROM_EMAIL,
+            [user.email],
+            fail_silently=False,
+        )
+    except Exception:
+        # Email delivery must not reveal account existence or break the response.
+        logger.exception(
+            "transactional_email_failed",
+            extra={"email_kind": "password_reset"},
+        )
+
+
+@api_view(["POST"])
+@permission_classes([AllowAny])
+@throttle_classes([PasswordResetRateThrottle])
+def password_reset_request(request):
+    """Request a password reset email.
+
+    POST /api/v1/auth/password-reset/ with {"email": "..."}
+
+    Always returns the same generic message whether or not the account
+    exists, preventing account enumeration.
+    """
+    serializer = PasswordResetRequestSerializer(data=request.data)
+    if not serializer.is_valid():
+        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+
+    email = serializer.validated_data["email"].strip().lower()
+    generic_detail = (
+        "If an account with that email exists, a password reset link has been sent."
+    )
+    user = User.objects.filter(email__iexact=email, is_active=True).first()
+    if user is not None:
+        raw_token = _issue_password_reset_token(user)
+        _send_password_reset_email(user, raw_token)
+    return Response({"detail": generic_detail}, status=status.HTTP_200_OK)
+
+
+@api_view(["POST"])
+@permission_classes([AllowAny])
+@throttle_classes([PasswordResetConfirmRateThrottle])
+def password_reset_confirm(request):
+    """Confirm a password reset with a single-use, expiring token.
+
+    POST /api/v1/auth/password-reset/confirm/ with
+    {"token": "...", "password": "...", "password_confirm": "..."}.
+    """
+    serializer = PasswordResetConfirmSerializer(data=request.data)
+    if not serializer.is_valid():
+        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+
+    raw_token = serializer.validated_data["token"].strip()
+    token_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+    invalid = Response(
+        {"detail": "Invalid or expired reset token."},
+        status=status.HTTP_400_BAD_REQUEST,
+    )
+
+    with transaction.atomic():
+        token = (
+            PasswordResetToken.objects.select_for_update()
+            .select_related("user")
+            .filter(token_hash=token_hash)
+            .first()
+        )
+        if token is None:
+            return invalid
+        now = timezone.now()
+        if token.used_at is not None or token.expires_at <= now:
+            return invalid
+        if not token.user.is_active:
+            return invalid
+
+        user = User.objects.select_for_update().get(pk=token.user_id)
+        user.set_password(serializer.validated_data["password"])
+        user.save(update_fields=["password"])
+        token.used_at = now
+        token.save(update_fields=["used_at"])
+        _blacklist_outstanding_refresh_tokens(user)
+
+    return Response(
+        {"detail": "Password has been reset successfully."},
+        status=status.HTTP_200_OK,
+    )
+
+
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+@throttle_classes([ChangePasswordRateThrottle])
+def change_password(request):
+    """Change the authenticated user's password.
+
+    POST /api/v1/auth/change-password/ with
+    {"current_password", "new_password", "new_password_confirm"}.
+
+    Verifies the current password, validates the new password, and
+    blacklists all outstanding refresh tokens so other sessions must sign
+    in again.
+    """
+    serializer = ChangePasswordSerializer(
+        data=request.data, context={"user": request.user}
+    )
+    if not serializer.is_valid():
+        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+
+    with transaction.atomic():
+        user = User.objects.select_for_update().get(pk=request.user.pk)
+        user.set_password(serializer.validated_data["new_password"])
+        user.save(update_fields=["password"])
+        _blacklist_outstanding_refresh_tokens(user)
+
+    return Response(
+        {"detail": "Password changed successfully."},
+        status=status.HTTP_200_OK,
+    )
+
+
 @api_view(["GET", "PATCH"])
 @permission_classes([IsAuthenticated])
 def me(request):
@@ -416,14 +724,26 @@ def me(request):
 @api_view(["GET", "POST"])
 @permission_classes([AllowAny])
 def category_list_create(request):
-    """List active categories or create a new category.
+    """List categories or create a new category.
 
     GET: Public endpoint. Returns only categories with is_active=True.
+    Platform administrators may pass ``?include_inactive=1`` to include
+    inactive categories for management.
     POST: Platform administrator only. Creates a new category.
     """
     if request.method == "GET":
-        categories = Category.objects.filter(is_active=True).order_by("name")
-        serializer = CategorySerializer(categories, many=True)
+        is_admin = bool(
+            request.user
+            and request.user.is_authenticated
+            and request.user.role == "admin"
+        )
+        include_inactive = str(
+            request.query_params.get("include_inactive", "")
+        ).strip().lower() in ("1", "true", "yes")
+        queryset = Category.objects.all()
+        if not (is_admin and include_inactive):
+            queryset = queryset.filter(is_active=True)
+        serializer = CategorySerializer(queryset.order_by("name"), many=True)
         return Response(serializer.data, status=status.HTTP_200_OK)
 
     # POST: platform admin only
@@ -439,7 +759,37 @@ def category_list_create(request):
     return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
 
+@api_view(["PATCH"])
+@permission_classes([IsPlatformAdmin])
+def category_detail_edit(request, category_id):
+    """Edit or activate/deactivate a category (platform admin only).
+
+    PATCH /api/v1/categories/<id>/ — accepts any subset of name,
+    description, sla_hours, lead_agency, and is_active. The slug is
+    immutable so existing report references remain stable.
+    """
+    try:
+        category = Category.objects.get(id=category_id)
+    except Category.DoesNotExist:
+        return Response(
+            {"detail": "Category not found."},
+            status=status.HTTP_404_NOT_FOUND,
+        )
+
+    serializer = CategoryUpdateSerializer(
+        data=request.data, partial=True, category=category
+    )
+    if not serializer.is_valid():
+        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+
+    for field, value in serializer.validated_data.items():
+        setattr(category, field, value)
+    category.save()
+    return Response(CategorySerializer(category).data, status=status.HTTP_200_OK)
+
+
 @api_view(["GET", "POST"])
+@throttle_classes([ReportCreateRateThrottle])
 def report_list_create(request):
     """List reports or create a new report.
 
@@ -458,18 +808,67 @@ def report_list_create(request):
     return _report_create(request)
 
 
-def _report_list(request):
-    """List reports with optional filtering.
+def _parse_report_bbox(request):
+    """Parse optional ``bbox=min_lng,min_lat,max_lng,max_lat``.
 
-    Public endpoint. Supports query params:
-    - category (slug)
-    - status
-    - state
-    - lga
-    - search (title, description, reference)
-    - ordering (-created_at, created_at)
+    Returns ``(bounds, None)`` on success (or ``(None, None)`` when the
+    parameter is absent) and ``(None, error_response)`` for malformed input.
     """
-    queryset = Report.objects.all()
+    raw = request.query_params.get("bbox")
+    if raw is None or not str(raw).strip():
+        return None, None
+    parts = [part.strip() for part in str(raw).split(",")]
+    error_response = Response(
+        {
+            "bbox": [
+                "Invalid bbox. Use min_lng,min_lat,max_lng,max_lat within "
+                "longitude [-180, 180] and latitude [-90, 90], with min values "
+                "less than max values."
+            ]
+        },
+        status=status.HTTP_400_BAD_REQUEST,
+    )
+    if len(parts) != 4 or any(part == "" for part in parts):
+        return None, error_response
+    try:
+        min_lng, min_lat, max_lng, max_lat = [Decimal(part) for part in parts]
+    except (InvalidOperation, ValueError):
+        return None, error_response
+    if not all(value.is_finite() for value in (min_lng, min_lat, max_lng, max_lat)):
+        return None, error_response
+    if not (-180 <= min_lng < max_lng <= 180):
+        return None, error_response
+    if not (-90 <= min_lat < max_lat <= 90):
+        return None, error_response
+    return (
+        {
+            "min_lng": min_lng,
+            "min_lat": min_lat,
+            "max_lng": max_lng,
+            "max_lat": max_lat,
+        },
+        None,
+    )
+
+
+def _filter_public_reports(request):
+    """Build the public report queryset with visibility and shared filters.
+
+    Supports category, status, state, lga, search, optional bbox, and the
+    admin-only ``include_hidden=1`` option. Returns ``(queryset, error)``.
+    """
+    queryset = Report.objects.select_related("category")
+
+    is_admin = bool(
+        request.user
+        and request.user.is_authenticated
+        and request.user.role == "admin"
+    )
+    include_hidden = str(
+        request.query_params.get("include_hidden", "")
+    ).strip().lower() in ("1", "true", "yes")
+    if not (is_admin and include_hidden):
+        queryset = queryset.filter(is_hidden=False)
 
     category_slug = request.query_params.get("category")
     if category_slug:
@@ -494,6 +893,36 @@ def _report_list(request):
             | Q(description__icontains=search)
             | Q(reference__icontains=search)
         )
+
+    bounds, bbox_error = _parse_report_bbox(request)
+    if bbox_error is not None:
+        return None, bbox_error
+    if bounds is not None:
+        queryset = queryset.filter(
+            latitude__gte=bounds["min_lat"],
+            latitude__lte=bounds["max_lat"],
+            longitude__gte=bounds["min_lng"],
+            longitude__lte=bounds["max_lng"],
+        )
+
+    return queryset, None
+
+
+def _report_list(request):
+    """List reports with optional filtering.
+
+    Public endpoint. Supports query params:
+    - category (slug)
+    - status
+    - state
+    - lga
+    - search (title, description, reference)
+    - bbox (min_lng,min_lat,max_lng,max_lat)
+    - ordering (-created_at, created_at)
+    """
+    queryset, filter_error = _filter_public_reports(request)
+    if filter_error is not None:
+        return filter_error
 
     ordering = request.query_params.get("ordering", "-created_at")
     if ordering in ("-created_at", "created_at"):
@@ -523,6 +952,95 @@ def _report_list(request):
             "page_size": page_size,
             "total_pages": (total + page_size - 1) // page_size,
             "results": serializer.data,
+        },
+        status=status.HTTP_200_OK,
+    )
+
+
+@api_view(["GET"])
+def report_map_markers(request):
+    """Return lightweight, privacy-safe markers for plotted reports.
+
+    Public endpoint. Applies the same visibility and filter rules as the
+    public report list (category, status, state, lga, search, bbox) but
+    returns only reports with complete coordinates in one bounded payload.
+    Supports ``limit`` (default 500, max 1000); ``truncated`` flags when
+    more matching markers exist than were returned.
+    """
+    queryset, filter_error = _filter_public_reports(request)
+    if filter_error is not None:
+        return filter_error
+
+    queryset = queryset.filter(
+        latitude__isnull=False, longitude__isnull=False
+    ).order_by("-created_at")
+
+    raw_limit = request.query_params.get("limit")
+    limit = 500
+    if raw_limit is not None and str(raw_limit).strip() != "":
+        try:
+            limit = int(str(raw_limit).strip())
+        except (TypeError, ValueError):
+            return Response(
+                {"limit": ["Limit must be an integer between 1 and 1000."]},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if limit < 1 or limit > 1000:
+            return Response(
+                {"limit": ["Limit must be an integer between 1 and 1000."]},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+    total = queryset.count()
+    markers = list(queryset.prefetch_related("supports")[:limit])
+    serializer = ReportMapMarkerSerializer(
+        markers, many=True, context={"request": request}
+    )
+    returned = len(serializer.data)
+    return Response(
+        {
+            "count": total,
+            "returned": returned,
+            "limit": limit,
+            "truncated": total > returned,
+            "markers": serializer.data,
+        },
+        status=status.HTTP_200_OK,
+    )
+
+
+@api_view(["GET"])
+def report_locations(request):
+    """Return live state/LGA filter options with visible report counts.
+
+    Public endpoint derived from non-hidden reports, ordered alphabetically
+    by state and LGA. Used to drive dependent state/LGA filters from live
+    data while skipping empty values.
+    """
+    rows = (
+        Report.objects.filter(is_hidden=False)
+        .exclude(state="")
+        .exclude(lga="")
+        .values("state", "lga")
+        .annotate(count=Count("id"))
+        .order_by("state", "lga")
+    )
+
+    state_map = {}
+    for row in rows:
+        state_name = (row["state"] or "").strip()
+        lga_name = (row["lga"] or "").strip()
+        if not state_name or not lga_name:
+            continue
+        entry = state_map.setdefault(state_name, {"state": state_name, "count": 0, "lgas": []})
+        entry["count"] += row["count"]
+        entry["lgas"].append({"lga": lga_name, "count": row["count"]})
+
+    states = [state_map[name] for name in sorted(state_map.keys())]
+    return Response(
+        {
+            "count": sum(item["count"] for item in states),
+            "states": states,
         },
         status=status.HTTP_200_OK,
     )
@@ -591,6 +1109,20 @@ def report_detail_edit(request, report_id):
             status=status.HTTP_404_NOT_FOUND,
         )
 
+    if report.is_hidden:
+        user = request.user
+        is_admin = bool(
+            user and user.is_authenticated and user.role == "admin"
+        )
+        is_reporter = bool(
+            user and user.is_authenticated and report.reporter_id == user.id
+        )
+        if not (is_admin or is_reporter):
+            return Response(
+                {"detail": "Report not found."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
     if request.method == "GET":
         serializer = ReportDetailSerializer(report, context={"request": request})
         return Response(serializer.data, status=status.HTTP_200_OK)
@@ -625,6 +1157,7 @@ def report_detail_edit(request, report_id):
 
 
 @api_view(["GET", "POST"])
+@throttle_classes([MediaUploadRateThrottle])
 def report_photos_list_create(request, report_id):
     """List photos for a report or upload a new photo.
 
@@ -789,6 +1322,25 @@ def _paginated_envelope(queryset, request, serializer_class=ReportListSerializer
 
 @api_view(["GET"])
 @permission_classes([IsAuthority])
+def authority_organization_detail(request):
+    """Return the authority user's organization details.
+
+    GET /api/v1/authority/organization/ — lets authority staff view the
+    verified name, state, sectors, and contact details of the organization
+    their account is scoped to.
+    """
+    user_org = request.user.organization
+    if user_org is None:
+        return Response(
+            {"detail": "Authority user is not assigned to an organization."},
+            status=status.HTTP_403_FORBIDDEN,
+        )
+    serializer = OrganizationSerializer(user_org)
+    return Response(serializer.data, status=status.HTTP_200_OK)
+
+
+@api_view(["GET"])
+@permission_classes([IsAuthority])
 def authority_reports_list(request):
     """List reports assigned to the authority user's organization.
 
@@ -804,7 +1356,9 @@ def authority_reports_list(request):
             status=status.HTTP_403_FORBIDDEN,
         )
 
-    queryset = Report.objects.filter(assigned_agency=user_org).order_by("-created_at")
+    queryset = Report.objects.filter(
+        assigned_agency=user_org, is_hidden=False
+    ).order_by("-created_at")
     return _paginated_envelope(queryset, request)
 
 
@@ -867,6 +1421,12 @@ def authority_report_status_update(request, report_id):
     # Explicit object-level check: DRF function-based views do not
     # automatically invoke object-level permissions, so the organization
     # scoping must be enforced here.
+    if report.is_hidden:
+        return Response(
+            {"detail": "Report not found."},
+            status=status.HTTP_404_NOT_FOUND,
+        )
+
     user_org = request.user.organization
     if user_org is None or report.assigned_agency_id != user_org.id:
         return Response(
@@ -893,6 +1453,83 @@ def authority_report_status_update(request, report_id):
     return Response(
         ReportDetailSerializer(report, context={"request": request}).data,
         status=status.HTTP_200_OK,
+    )
+
+
+@api_view(["POST"])
+@permission_classes([IsAuthority])
+@throttle_classes([MediaUploadRateThrottle])
+def authority_report_resolution_evidence_upload(request, report_id):
+    """Upload post-resolution evidence for an assigned, resolved report.
+
+    POST /api/v1/authority/reports/<id>/resolution-evidence/ (multipart:
+    image, optional caption). Only authority staff from the assigned
+    organization may upload, and only after the report status is Resolved.
+    """
+    try:
+        report = Report.objects.get(id=report_id)
+    except Report.DoesNotExist:
+        return Response(
+            {"detail": "Report not found."},
+            status=status.HTTP_404_NOT_FOUND,
+        )
+
+    if report.is_hidden:
+        return Response(
+            {"detail": "Report not found."},
+            status=status.HTTP_404_NOT_FOUND,
+        )
+
+    user_org = request.user.organization
+    if user_org is None or report.assigned_agency_id != user_org.id:
+        return Response(
+            {"detail": "Report is not assigned to your organization."},
+            status=status.HTTP_403_FORBIDDEN,
+        )
+
+    if report.status != "Resolved":
+        return Response(
+            {
+                "detail": (
+                    "Resolution evidence can only be uploaded after the "
+                    "report is marked Resolved."
+                )
+            },
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    with transaction.atomic():
+        locked_report = Report.objects.select_for_update().get(id=report_id)
+        existing_count = ReportResolutionPhoto.objects.filter(
+            report=locked_report
+        ).count()
+        if existing_count >= MAX_RESOLUTION_PHOTOS_PER_REPORT:
+            return Response(
+                {
+                    "detail": (
+                        f"Maximum {MAX_RESOLUTION_PHOTOS_PER_REPORT} resolution "
+                        "evidence photos per report."
+                    )
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        serializer = ReportResolutionPhotoUploadSerializer(
+            data=request.data,
+            context={
+                "request": request,
+                "report": locked_report,
+                "uploaded_by": request.user,
+            },
+        )
+        if not serializer.is_valid():
+            return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+
+        photo = serializer.save()
+
+    return Response(
+        ReportResolutionPhotoSerializer(photo, context={"request": request}).data,
+        status=status.HTTP_201_CREATED,
     )
 
 
@@ -959,7 +1596,23 @@ def admin_report_assignment(request, report_id):
     if not serializer.is_valid():
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
+    previous_org_id = report.assigned_agency_id
     serializer.save()
+    new_org = report.assigned_agency
+    if new_org is not None and new_org.id != previous_org_id:
+        recipients = User.objects.filter(
+            role=User.ROLE_AUTHORITY,
+            is_active=True,
+            organization=new_org,
+        ).exclude(id=request.user.id)
+        for recipient in recipients:
+            create_notification(
+                recipient=recipient,
+                report=report,
+                kind=Notification.KIND_ASSIGNMENT,
+                title=f"New report assigned: {report.reference}",
+                body=f'"{report.title}" was assigned to {new_org.name}.',
+            )
     return Response(
         ReportDetailSerializer(report, context={"request": request}).data,
         status=status.HTTP_200_OK,
@@ -1003,6 +1656,15 @@ def report_comments_list_create(request, report_id):
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
     comment = serializer.save(author=request.user)
+    if report.reporter_id and report.reporter_id != request.user.id:
+        excerpt = comment.body if len(comment.body) <= 160 else f"{comment.body[:157]}..."
+        create_notification(
+            recipient=report.reporter,
+            report=report,
+            kind=Notification.KIND_COMMENT,
+            title=f"New comment on {report.reference}",
+            body=f'"{excerpt}"',
+        )
     return Response(
         ReportCommentSerializer(comment).data,
         status=status.HTTP_201_CREATED,
@@ -1086,15 +1748,161 @@ def report_flag_create(request, report_id):
     )
 
 
+# --- Notifications (authenticated users; strict recipient scoping) ---
+
+def _unread_notification_count(user):
+    return Notification.objects.filter(
+        recipient=user, read_at__isnull=True
+    ).count()
+
+
+@api_view(["GET"])
+@permission_classes([IsAuthenticated])
+def notifications_list(request):
+    """List the authenticated user's notifications, newest first.
+
+    Supports ``?page=N`` and optional ``?unread=1`` (or ``true``) to return
+    only unread items. The response includes ``unread_count`` alongside the
+    standard pagination envelope.
+    """
+    queryset = Notification.objects.filter(
+        recipient=request.user
+    ).select_related("report")
+    unread_param = str(request.query_params.get("unread", "")).strip().lower()
+    if unread_param in ("1", "true", "yes"):
+        queryset = queryset.filter(read_at__isnull=True)
+    queryset = queryset.order_by("-created_at", "-id")
+
+    response = _paginated_envelope(
+        queryset, request, serializer_class=NotificationSerializer
+    )
+    response.data["unread_count"] = _unread_notification_count(request.user)
+    return response
+
+
+@api_view(["GET"])
+@permission_classes([IsAuthenticated])
+def notifications_unread_count(request):
+    """Return the authenticated user's unread notification count."""
+    return Response(
+        {"unread_count": _unread_notification_count(request.user)},
+        status=status.HTTP_200_OK,
+    )
+
+
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+def notification_mark_read(request, notification_id):
+    """Mark one notification as read (idempotent, recipient-scoped).
+
+    Returns 404 for notifications owned by another user (no existence leak).
+    """
+    try:
+        notification = Notification.objects.select_related("report").get(
+            id=notification_id, recipient=request.user
+        )
+    except Notification.DoesNotExist:
+        return Response(
+            {"detail": "Notification not found."},
+            status=status.HTTP_404_NOT_FOUND,
+        )
+
+    if notification.read_at is None:
+        notification.read_at = timezone.now()
+        notification.save(update_fields=["read_at"])
+
+    return Response(
+        {
+            "notification": NotificationSerializer(notification).data,
+            "unread_count": _unread_notification_count(request.user),
+        },
+        status=status.HTTP_200_OK,
+    )
+
+
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+def notifications_read_all(request):
+    """Mark all of the authenticated user's unread notifications as read."""
+    updated = Notification.objects.filter(
+        recipient=request.user, read_at__isnull=True
+    ).update(read_at=timezone.now())
+    return Response(
+        {"updated": updated, "unread_count": 0},
+        status=status.HTTP_200_OK,
+    )
+
+
+def _set_report_visibility(report, actor, hide, note=""):
+    """Hide or restore a report, recording audit history and notifying the reporter.
+
+    Idempotent: returns False (and writes nothing) when the report is
+    already in the requested visibility state. Callers should invoke this
+    inside a transaction.
+    """
+    if bool(report.is_hidden) == bool(hide):
+        return False
+
+    note = (note or "").strip()
+    if hide:
+        report.is_hidden = True
+        report.hidden_at = timezone.now()
+        report.hidden_by = actor
+        action = MODERATION_ACTION_REPORT_HIDDEN
+        title = f"Report {report.reference} hidden"
+        body = (
+            f'Your report "{report.title}" was hidden by a moderator '
+            "pending review."
+        )
+    else:
+        report.is_hidden = False
+        report.hidden_at = None
+        report.hidden_by = None
+        action = MODERATION_ACTION_REPORT_RESTORED
+        title = f"Report {report.reference} restored"
+        body = (
+            f'Your report "{report.title}" was restored and is visible again.'
+        )
+    report.save(update_fields=["is_hidden", "hidden_at", "hidden_by"])
+
+    ReportModerationEvent.objects.create(
+        report=report,
+        actor=actor,
+        action=action,
+        note=note,
+    )
+
+    actor_id = getattr(actor, "id", None)
+    if report.reporter_id and report.reporter_id != actor_id:
+        create_notification(
+            recipient=report.reporter,
+            report=report,
+            kind=Notification.KIND_MODERATION,
+            title=title,
+            body=body,
+        )
+    return True
+
+
 @api_view(["GET"])
 @permission_classes([IsPlatformAdmin])
 def admin_report_flags_list(request):
     """Paginated list of report flags for platform administrators.
 
-    Exposes only minimal moderation data (report reference, reason,
-    timestamp). Never exposes flagger identity or reporter private data.
+    Supports an optional ``?status=pending|resolved|dismissed`` filter.
+    Exposes moderation data and report state but never exposes flagger
+    identity or reporter private data.
     """
-    queryset = ReportFlag.objects.select_related("report").order_by("-created_at")
+    queryset = ReportFlag.objects.select_related("report", "resolved_by").order_by(
+        "-created_at", "-id"
+    )
+    status_filter = str(request.query_params.get("status", "")).strip().lower()
+    if status_filter in (
+        REPORT_FLAG_STATUS_PENDING,
+        REPORT_FLAG_STATUS_RESOLVED,
+        REPORT_FLAG_STATUS_DISMISSED,
+    ):
+        queryset = queryset.filter(status=status_filter)
 
     page_size = 20
     try:
@@ -1119,6 +1927,324 @@ def admin_report_flags_list(request):
             "results": serializer.data,
         },
         status=status.HTTP_200_OK,
+    )
+
+
+@api_view(["PATCH"])
+@permission_classes([IsPlatformAdmin])
+def admin_report_flag_decision(request, flag_id):
+    """Resolve or dismiss a report flag (platform admin only).
+
+    PATCH /api/v1/admin/reports/flags/<id>/ — body:
+    ``{ "status": "resolved" | "dismissed", "note": "...", "hide_report": bool }``.
+
+    Decisions are final; re-sending the same decision is idempotent and
+    changing an already-decided flag returns 409 Conflict. Resolving a flag
+    with ``hide_report`` also hides the report from public/authority feeds.
+    Every decision is recorded in the moderation audit trail.
+    """
+    try:
+        flag = ReportFlag.objects.select_related("report").get(id=flag_id)
+    except ReportFlag.DoesNotExist:
+        return Response(
+            {"detail": "Flag not found."},
+            status=status.HTTP_404_NOT_FOUND,
+        )
+
+    serializer = ReportFlagDecisionSerializer(data=request.data)
+    if not serializer.is_valid():
+        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+
+    new_status = serializer.validated_data["status"]
+    note = serializer.validated_data.get("note", "")
+    hide_report = serializer.validated_data.get("hide_report", False)
+
+    with transaction.atomic():
+        locked_flag = (
+            ReportFlag.objects.select_for_update()
+            .select_related("report")
+            .get(id=flag_id)
+        )
+        if locked_flag.status != REPORT_FLAG_STATUS_PENDING:
+            if locked_flag.status == new_status:
+                return Response(
+                    ReportFlagAdminSerializer(locked_flag).data,
+                    status=status.HTTP_200_OK,
+                )
+            return Response(
+                {"detail": "This flag has already been decided."},
+                status=status.HTTP_409_CONFLICT,
+            )
+
+        locked_flag.status = new_status
+        locked_flag.resolution_note = note
+        locked_flag.resolved_at = timezone.now()
+        locked_flag.resolved_by = request.user
+        locked_flag.save(
+            update_fields=[
+                "status",
+                "resolution_note",
+                "resolved_at",
+                "resolved_by",
+            ]
+        )
+        action = (
+            MODERATION_ACTION_FLAG_RESOLVED
+            if new_status == REPORT_FLAG_STATUS_RESOLVED
+            else MODERATION_ACTION_FLAG_DISMISSED
+        )
+        ReportModerationEvent.objects.create(
+            report=locked_flag.report,
+            flag=locked_flag,
+            actor=request.user,
+            action=action,
+            note=note,
+        )
+        if hide_report and new_status == REPORT_FLAG_STATUS_RESOLVED:
+            _set_report_visibility(
+                locked_flag.report, request.user, True, note
+            )
+
+    flag = ReportFlag.objects.select_related("report", "resolved_by").get(
+        id=flag_id
+    )
+    return Response(
+        ReportFlagAdminSerializer(flag).data, status=status.HTTP_200_OK
+    )
+
+
+@api_view(["PATCH"])
+@permission_classes([IsPlatformAdmin])
+def admin_report_visibility_update(request, report_id):
+    """Hide or restore a report (platform admin only).
+
+    PATCH /api/v1/admin/reports/<id>/visibility/ — body:
+    ``{ "is_hidden": bool, "note": "..." }``. Hidden reports are excluded
+    from public and authority feeds; the action is audited and the reporter
+    is notified.
+    """
+    try:
+        report = Report.objects.get(id=report_id)
+    except Report.DoesNotExist:
+        return Response(
+            {"detail": "Report not found."},
+            status=status.HTTP_404_NOT_FOUND,
+        )
+
+    serializer = ReportVisibilitySerializer(data=request.data)
+    if not serializer.is_valid():
+        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+
+    with transaction.atomic():
+        report = Report.objects.select_for_update().get(id=report_id)
+        _set_report_visibility(
+            report,
+            request.user,
+            serializer.validated_data["is_hidden"],
+            serializer.validated_data.get("note", ""),
+        )
+
+    report.refresh_from_db()
+    return Response(
+        ReportDetailSerializer(report, context={"request": request}).data,
+        status=status.HTTP_200_OK,
+    )
+
+
+@api_view(["GET"])
+@permission_classes([IsPlatformAdmin])
+def admin_report_moderation_history(request):
+    """Paginated moderation audit trail (platform admin only).
+
+    GET /api/v1/admin/reports/moderation-history/ — supports optional
+    ``report_id`` and ``flag_id`` query filters.
+    """
+    queryset = ReportModerationEvent.objects.select_related(
+        "report", "flag", "actor"
+    ).order_by("-created_at", "-id")
+
+    report_id = request.query_params.get("report_id")
+    if report_id:
+        try:
+            queryset = queryset.filter(report_id=int(report_id))
+        except (TypeError, ValueError):
+            pass
+
+    flag_id = request.query_params.get("flag_id")
+    if flag_id:
+        try:
+            queryset = queryset.filter(flag_id=int(flag_id))
+        except (TypeError, ValueError):
+            pass
+
+    return _paginated_envelope(
+        queryset, request, serializer_class=ReportModerationEventSerializer
+    )
+
+
+@api_view(["GET"])
+@permission_classes([AllowAny])
+def organizations_approved_list(request):
+    """List approved organizations for claim selection.
+
+    GET /api/v1/organizations/approved/
+    Public safe fields only (no contact details or internal metadata).
+    """
+    queryset = Organization.objects.filter(approval_status="approved").order_by(
+        "name"
+    )
+    serializer = PublicOrganizationSerializer(queryset, many=True)
+    return Response(serializer.data, status=status.HTTP_200_OK)
+
+
+@api_view(["GET"])
+@permission_classes([IsAuthenticated])
+def organization_onboarding_mine(request):
+    """Return the authenticated user's own onboarding requests and claims.
+
+    GET /api/v1/organizations/onboarding/mine/
+    Strictly scoped to request.user.
+    """
+    org_requests = Organization.objects.filter(
+        submitted_by=request.user
+    ).order_by("-submitted_at")
+    claims = (
+        OrganizationClaimRequest.objects.filter(user=request.user)
+        .select_related("user", "organization", "reviewed_by")
+        .order_by("-submitted_at")
+    )
+    return Response(
+        {
+            "organization_requests": OrganizationRequestStatusSerializer(
+                org_requests, many=True
+            ).data,
+            "claim_requests": OrganizationClaimSerializer(claims, many=True).data,
+        },
+        status=status.HTTP_200_OK,
+    )
+
+
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+@throttle_classes([OrganizationOnboardingRateThrottle])
+def organization_onboarding_request(request):
+    """Submit an organization onboarding request or claim.
+
+    POST /api/v1/organizations/onboarding/
+
+    mode="new": creates a pending Organization with the supplied details
+    (validated against canonical state/LGA and sector rules) and records
+    the requester. Admins approve/reject via the admin organization API.
+
+    mode="claim": requests to join an existing approved organization as
+    authority staff. Admins approve/reject via the organization claims API.
+    """
+    user = request.user
+    if user.role == User.ROLE_ADMIN:
+        return Response(
+            {
+                "detail": (
+                    "Platform administrators manage organizations directly "
+                    "and cannot submit onboarding requests."
+                )
+            },
+            status=status.HTTP_403_FORBIDDEN,
+        )
+
+    mode = request.data.get("mode")
+    if mode is None:
+        mode = (
+            "claim"
+            if "organization" in request.data and "name" not in request.data
+            else "new"
+        )
+    if mode not in ("new", "claim"):
+        return Response(
+            {"detail": "Invalid onboarding mode. Use 'new' or 'claim'."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    if mode == "new":
+        if user.organization_id is not None:
+            return Response(
+                {"detail": "You are already associated with an organization."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        serializer = OrganizationRequestCreateSerializer(data=request.data)
+        if not serializer.is_valid():
+            return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+        data = serializer.validated_data
+        try:
+            org = Organization.objects.create(
+                name=data["name"],
+                code=data["code"],
+                state=data["state"],
+                sectors=data["sectors"],
+                approval_status="pending",
+                contact_email=data["contact_email"],
+                contact_phone=data["contact_phone"],
+                headquarters=data.get("headquarters", ""),
+                submitted_by=user,
+            )
+        except IntegrityError:
+            return Response(
+                {"code": ["An organization with this code already exists."]},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        return Response(
+            OrganizationRequestStatusSerializer(org).data,
+            status=status.HTTP_201_CREATED,
+        )
+
+    # mode == "claim"
+    serializer = OrganizationClaimCreateSerializer(data=request.data)
+    if not serializer.is_valid():
+        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+    org = Organization.objects.filter(
+        id=serializer.validated_data["organization"]
+    ).first()
+    if org is None:
+        return Response(
+            {"detail": "Organization not found."},
+            status=status.HTTP_404_NOT_FOUND,
+        )
+    if org.approval_status != "approved":
+        return Response(
+            {"detail": "Only approved organizations can be claimed."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+    if user.organization_id == org.id:
+        return Response(
+            {"detail": "You already belong to this organization."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+    if user.organization_id is not None:
+        return Response(
+            {"detail": "You are already associated with another organization."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+    if OrganizationClaimRequest.objects.filter(
+        user=user,
+        organization=org,
+        status=OrganizationClaimRequest.STATUS_PENDING,
+    ).exists():
+        return Response(
+            {
+                "detail": (
+                    "You already have a pending claim for this organization."
+                )
+            },
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+    claim = OrganizationClaimRequest.objects.create(
+        user=user,
+        organization=org,
+        message=serializer.validated_data.get("message", ""),
+        status=OrganizationClaimRequest.STATUS_PENDING,
+    )
+    return Response(
+        OrganizationClaimSerializer(claim).data,
+        status=status.HTTP_201_CREATED,
     )
 
 
@@ -1452,6 +2578,62 @@ def admin_user_profile_update(request, user_id):
     return Response(detail_serializer.data, status=status.HTTP_200_OK)
 
 
+@api_view(["PATCH"])
+@permission_classes([IsPlatformAdmin])
+def admin_user_organization_update(request, user_id):
+    """Assign or unassign a user's organization (platform admin only).
+
+    PATCH /api/v1/admin/users/<id>/organization/
+    Body: {"organization": <organization_id> | null}
+
+    - Only authority staff can be assigned to an organization.
+    - Only approved organizations can receive staff.
+    - null unassigns the user from any organization.
+    - Changes are audited in UserOrganizationHistory.
+    """
+    try:
+        target = User.objects.get(id=user_id)
+    except User.DoesNotExist:
+        return Response(
+            {"detail": "User not found."},
+            status=status.HTTP_404_NOT_FOUND,
+        )
+
+    serializer = AdminUserOrganizationUpdateSerializer(data=request.data)
+    if not serializer.is_valid():
+        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+
+    org_id = serializer.validated_data["organization"]
+    organization = None
+    if org_id is not None:
+        try:
+            organization = Organization.objects.get(id=org_id)
+        except Organization.DoesNotExist:
+            return Response(
+                {"organization": ["Organization not found."]},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+    try:
+        with transaction.atomic():
+            target = assign_user_organization(
+                target,
+                organization,
+                changed_by=request.user,
+                reason="Administrator assignment",
+            )
+    except ValueError as exc:
+        return Response(
+            {"detail": str(exc)},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    target.refresh_from_db()
+    return Response(
+        AdminUserListSerializer(target).data, status=status.HTTP_200_OK
+    )
+
+
 @api_view(["GET"])
 @permission_classes([IsPlatformAdmin])
 def admin_user_audit_history(request, user_id):
@@ -1477,15 +2659,20 @@ def admin_user_audit_history(request, user_id):
     role_history = UserRoleHistorySerializer(
         target.role_history.all(), many=True
     ).data
+    organization_history = UserOrganizationHistorySerializer(
+        target.organization_history.select_related("changed_by"), many=True
+    ).data
 
     # Normalize entries with a type field and merge-sort by changed_at.
     for entry in status_history:
         entry["type"] = "status"
     for entry in role_history:
         entry["type"] = "role"
+    for entry in organization_history:
+        entry["type"] = "organization"
 
     combined = sorted(
-        status_history + role_history,
+        status_history + role_history + organization_history,
         key=lambda e: e["changed_at"],
         reverse=True,
     )
@@ -1522,7 +2709,9 @@ def admin_organizations_list(request):
     if ordering not in allowed_ordering:
         ordering = "name"
 
-    queryset = Organization.objects.all().order_by(ordering)
+    queryset = Organization.objects.select_related(
+        "submitted_by", "reviewed_by"
+    ).order_by(ordering)
 
     if search:
         queryset = queryset.filter(
@@ -1545,7 +2734,7 @@ def admin_organizations_list(request):
     end = start + page_size
     page_queryset = queryset[start:end]
 
-    serializer = OrganizationSerializer(page_queryset, many=True)
+    serializer = AdminOrganizationSerializer(page_queryset, many=True)
     return Response(
         {
             "count": total,
@@ -1572,7 +2761,9 @@ def admin_organization_detail(request, org_id):
     submitted_at, created_at, updated_at) are rejected.
     """
     try:
-        org = Organization.objects.get(id=org_id)
+        org = Organization.objects.select_related(
+            "submitted_by", "reviewed_by"
+        ).get(id=org_id)
     except Organization.DoesNotExist:
         return Response(
             {"detail": "Organization not found."},
@@ -1580,7 +2771,7 @@ def admin_organization_detail(request, org_id):
         )
 
     if request.method == "GET":
-        serializer = OrganizationSerializer(org)
+        serializer = AdminOrganizationSerializer(org)
         data = serializer.data
 
         # Include associated authority users (safe fields only)
@@ -1600,7 +2791,7 @@ def admin_organization_detail(request, org_id):
             setattr(org, field, serializer.validated_data[field])
     org.save()
 
-    detail_serializer = OrganizationSerializer(org)
+    detail_serializer = AdminOrganizationSerializer(org)
     return Response(detail_serializer.data, status=status.HTTP_200_OK)
 
 
@@ -1641,8 +2832,283 @@ def admin_organization_approval(request, org_id):
     serializer.is_valid(raise_exception=True)
 
     new_status = serializer.validated_data["approval_status"]
+    note = serializer.validated_data.get("note", "") or ""
     org.approval_status = new_status
-    org.save(update_fields=["approval_status", "updated_at"])
+    org.review_note = note
+    org.reviewed_by = request.user
+    org.reviewed_at = timezone.now()
+    org.save(
+        update_fields=[
+            "approval_status",
+            "review_note",
+            "reviewed_by",
+            "reviewed_at",
+            "updated_at",
+        ]
+    )
 
-    detail_serializer = OrganizationSerializer(org)
+    # Notify the requester (or organization contact) by email, best effort.
+    recipient_email = None
+    if org.submitted_by_id:
+        recipient_email = org.submitted_by.email
+    elif org.contact_email:
+        recipient_email = org.contact_email
+    if recipient_email:
+        decision_word = "approved" if new_status == "approved" else "rejected"
+        body = (
+            f"Hello,\n\nYour CivicTrace organization request for "
+            f"{org.name} ({org.code}) was {decision_word}."
+        )
+        if note:
+            body += f"\n\nReviewer note: {note}"
+        body += "\n\nCivicTrace"
+        try:
+            send_mail(
+                f"Organization request {decision_word}: {org.name}",
+                body,
+                settings.DEFAULT_FROM_EMAIL,
+                [recipient_email],
+                fail_silently=False,
+            )
+        except Exception:
+            logger.exception(
+                "transactional_email_failed",
+                extra={"email_kind": "organization_decision"},
+            )
+
+    detail_serializer = AdminOrganizationSerializer(org)
     return Response(detail_serializer.data, status=status.HTTP_200_OK)
+
+
+@api_view(["GET"])
+@permission_classes([IsPlatformAdmin])
+def admin_organization_claims_list(request):
+    """List organization claim requests for platform administrators.
+
+    GET /api/v1/admin/organization-claims/
+    Filters: status (pending/approved/rejected), organization (id), search
+    across claimant name/email and organization name/code.
+    """
+    queryset = OrganizationClaimRequest.objects.select_related(
+        "user", "organization", "reviewed_by"
+    ).order_by("-submitted_at")
+
+    status_filter = request.query_params.get("status", "").strip()
+    if status_filter:
+        queryset = queryset.filter(status=status_filter)
+
+    organization_id = request.query_params.get("organization", "").strip()
+    if organization_id:
+        try:
+            queryset = queryset.filter(organization_id=int(organization_id))
+        except (TypeError, ValueError):
+            pass
+
+    search = request.query_params.get("search", "").strip()
+    if search:
+        queryset = queryset.filter(
+            Q(user__email__icontains=search)
+            | Q(user__name__icontains=search)
+            | Q(organization__name__icontains=search)
+            | Q(organization__code__icontains=search)
+        )
+
+    return _paginated_envelope(
+        queryset, request, serializer_class=OrganizationClaimSerializer
+    )
+
+
+@api_view(["PATCH"])
+@permission_classes([IsPlatformAdmin])
+def admin_organization_claim_decision(request, claim_id):
+    """Approve or reject an organization claim (platform admin only).
+
+    PATCH /api/v1/admin/organization-claims/<id>/
+    Body: {"status": "approved"|"rejected", "decision_note": "..."}
+
+    Approving assigns the claimant to the approved organization, promotes
+    a resident claimant to authority staff (with role audit history), and
+    records organization assignment audit history. Decided claims are final.
+    """
+    try:
+        claim = OrganizationClaimRequest.objects.get(id=claim_id)
+    except OrganizationClaimRequest.DoesNotExist:
+        return Response(
+            {"detail": "Claim request not found."},
+            status=status.HTTP_404_NOT_FOUND,
+        )
+
+    serializer = OrganizationClaimDecisionSerializer(data=request.data)
+    if not serializer.is_valid():
+        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+
+    new_status = serializer.validated_data["status"]
+    note = serializer.validated_data.get("decision_note", "") or ""
+
+    try:
+        with transaction.atomic():
+            claim = (
+                OrganizationClaimRequest.objects.select_for_update()
+                .select_related("user", "organization")
+                .get(pk=claim.pk)
+            )
+            if claim.status != OrganizationClaimRequest.STATUS_PENDING:
+                raise ValueError(
+                    f"Cannot change a claim that is already {claim.status}."
+                )
+
+            if new_status == OrganizationClaimRequest.STATUS_APPROVED:
+                org = Organization.objects.select_for_update().get(
+                    pk=claim.organization_id
+                )
+                if org.approval_status != "approved":
+                    raise ValueError(
+                        "Organization must be approved before claims "
+                        "can be approved."
+                    )
+                target = User.objects.select_for_update().get(pk=claim.user_id)
+                if target.role == User.ROLE_ADMIN:
+                    raise ValueError(
+                        "Platform administrator accounts cannot be "
+                        "assigned to an organization."
+                    )
+                if (
+                    target.organization_id
+                    and target.organization_id != org.id
+                ):
+                    raise ValueError(
+                        "User is already assigned to another organization."
+                    )
+                if target.role == User.ROLE_RESIDENT:
+                    change_user_role(
+                        target,
+                        new_role=User.ROLE_AUTHORITY,
+                        changed_by=request.user,
+                        reason="Organization claim approved",
+                    )
+                assign_user_organization(
+                    target,
+                    org,
+                    changed_by=request.user,
+                    reason="Organization claim approved",
+                )
+
+            claim.status = new_status
+            claim.reviewed_by = request.user
+            claim.reviewed_at = timezone.now()
+            claim.decision_note = note
+            claim.save(
+                update_fields=[
+                    "status",
+                    "reviewed_by",
+                    "reviewed_at",
+                    "decision_note",
+                ]
+            )
+    except ValueError as exc:
+        return Response(
+            {"detail": str(exc)},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    claim.refresh_from_db()
+    claim = (
+        OrganizationClaimRequest.objects.select_related(
+            "user", "organization", "reviewed_by"
+        ).get(pk=claim.pk)
+    )
+    return Response(
+        OrganizationClaimSerializer(claim).data,
+        status=status.HTTP_200_OK,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Phase 7: Platform & authority analytics + CSV export
+# ---------------------------------------------------------------------------
+
+
+def _analytics_months(request):
+    try:
+        months = int(request.query_params.get("months", 6))
+    except (TypeError, ValueError):
+        months = 6
+    return max(1, min(months, 24))
+
+
+def _csv_download(csv_text, filename):
+    response = HttpResponse(csv_text, content_type="text/csv; charset=utf-8")
+    response["Content-Disposition"] = f'attachment; filename="{filename}"'
+    response["X-Content-Type-Options"] = "nosniff"
+    return response
+
+
+@api_view(["GET"])
+@permission_classes([IsPlatformAdmin])
+def admin_analytics(request):
+    """Platform-wide report analytics (admin only).
+
+    GET /api/v1/admin/analytics/?months=6
+    Aggregates status counts, category mix, resolution time, SLA breaches,
+    trailing monthly trends and hotspot lists. Reporter identity is never
+    included.
+    """
+    queryset = Report.objects.all()
+    payload = build_analytics(
+        queryset, months=_analytics_months(request)
+    )
+    payload["scope"] = "platform"
+    return Response(payload, status=status.HTTP_200_OK)
+
+
+@api_view(["GET"])
+@permission_classes([IsPlatformAdmin])
+def admin_analytics_export(request):
+    """Download every report as CSV for admin analytics (admin only)."""
+    csv_text = build_reports_csv(Report.objects.all())
+    stamp = timezone.now().strftime("%Y%m%d-%H%M")
+    return _csv_download(csv_text, f"civictrace-reports-{stamp}.csv")
+
+
+@api_view(["GET"])
+@permission_classes([IsAuthority])
+def authority_analytics(request):
+    """Organization-scoped report analytics (authority only)."""
+    user_org = request.user.organization
+    if user_org is None:
+        return Response(
+            {"detail": "Authority user is not assigned to an organization."},
+            status=status.HTTP_403_FORBIDDEN,
+        )
+    queryset = Report.objects.filter(
+        assigned_agency=user_org, is_hidden=False
+    )
+    payload = build_analytics(
+        queryset, months=_analytics_months(request)
+    )
+    payload["scope"] = "organization"
+    payload["organization"] = {
+        "id": user_org.id,
+        "name": user_org.name,
+        "code": user_org.code,
+    }
+    return Response(payload, status=status.HTTP_200_OK)
+
+
+@api_view(["GET"])
+@permission_classes([IsAuthority])
+def authority_analytics_export(request):
+    """Download organization-assigned reports as CSV for authority staff."""
+    user_org = request.user.organization
+    if user_org is None:
+        return Response(
+            {"detail": "Authority user is not assigned to an organization."},
+            status=status.HTTP_403_FORBIDDEN,
+        )
+    queryset = Report.objects.filter(
+        assigned_agency=user_org, is_hidden=False
+    )
+    csv_text = build_reports_csv(queryset)
+    code = "".join(ch for ch in (user_org.code or "org") if ch.isalnum()) or "org"
+    stamp = timezone.now().strftime("%Y%m%d-%H%M")
+    return _csv_download(csv_text, f"civictrace-{code}-reports-{stamp}.csv")

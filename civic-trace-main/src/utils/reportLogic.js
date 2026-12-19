@@ -1,4 +1,4 @@
-import { REPORT_STATUSES } from './civicConstants.js';
+import { NIGERIAN_STATES, REPORT_STATUSES } from './civicConstants.js';
 
 export function filterAndSortReports(reports, filters = {}) {
   const {
@@ -130,6 +130,17 @@ export function validateRegisterForm(values) {
   if (password !== confirmPassword) {
     errors.confirmPassword = 'Passwords do not match.';
   }
+  const state = (values.state || '').trim();
+  const lga = (values.lga || '').trim();
+  const stateObj = NIGERIAN_STATES.find((s) => s.name === state);
+  if (!stateObj) {
+    errors.state = 'Select your state.';
+  }
+  if (!lga) {
+    errors.lga = 'Select your Local Government Area.';
+  } else if (!stateObj || !stateObj.lgas.includes(lga)) {
+    errors.lga = 'Select a valid Local Government Area for your state.';
+  }
   if (!values.acceptTerms) {
     errors.acceptTerms = 'You must agree to the CivicTrace Terms and Privacy Notice.';
   }
@@ -138,6 +149,48 @@ export function validateRegisterForm(values) {
     isValid: Object.keys(errors).length === 0,
     errors,
   };
+}
+
+export function validatePasswordResetRequestForm(values) {
+  const errors = {};
+  const email = (values.email || '').trim();
+  if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    errors.email = 'Enter a valid email address.';
+  }
+  return { isValid: Object.keys(errors).length === 0, errors };
+}
+
+export function validatePasswordResetConfirmForm(values) {
+  const errors = {};
+  const password = values.password || '';
+  const confirmPassword = values.confirmPassword || '';
+  if (password.length < 8) {
+    errors.password = 'Password must be at least 8 characters.';
+  }
+  if (password !== confirmPassword) {
+    errors.confirmPassword = 'Passwords do not match.';
+  }
+  return { isValid: Object.keys(errors).length === 0, errors };
+}
+
+export function validateChangePasswordForm(values) {
+  const errors = {};
+  const currentPassword = values.currentPassword || '';
+  const newPassword = values.newPassword || '';
+  const newPasswordConfirm = values.newPasswordConfirm || '';
+  if (!currentPassword) {
+    errors.currentPassword = 'Enter your current password.';
+  }
+  if (newPassword.length < 8) {
+    errors.newPassword = 'New password must be at least 8 characters.';
+  }
+  if (newPassword !== newPasswordConfirm) {
+    errors.newPasswordConfirm = 'New passwords do not match.';
+  }
+  if (currentPassword && newPassword && currentPassword === newPassword) {
+    errors.newPassword = 'New password must be different from your current password.';
+  }
+  return { isValid: Object.keys(errors).length === 0, errors };
 }
 
 export function validateProgressUpdate({ nextStatus, note, hasResolutionEvidence, currentStatus }) {

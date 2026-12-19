@@ -1,19 +1,37 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams, useNavigate } from 'react-router-dom';
 import { List, Map as MapIcon, RotateCcw, Search } from 'lucide-react';
 import { reportsApi, categoriesApi } from '../../services/civicService.js';
 import { NIGERIAN_STATES, REPORT_STATUSES } from '../../utils/civicConstants.js';
 import {
   mapReportFromApi,
+  mapReportMarkerFromApi,
   mapCategoryFromApi,
   buildReportListParams,
   sortReportsClientSide,
 } from '../../utils/reportApiMapping.js';
+import {
+  buildLocationFilterOptions,
+  buildMapMarkersParams,
+  getReportCoordinates,
+  mapLocationsFromApi,
+} from '../../utils/mapLogic.js';
 import { ReportCard } from '../../components/ReportCard.jsx';
 import { InteractiveMapPanel } from '../../components/InteractiveMapPanel.jsx';
 import { EmptyState, ErrorBanner, LoadingSkeleton } from '../../components/StateFeedback.jsx';
+import { buildPageSeo } from '../../utils/seo.js';
+import { useDocumentSeo } from '../../hooks/useDocumentSeo.js';
+
+const MAP_MARKER_LIMIT = 500;
+const EXPLORE_SEO = buildPageSeo({
+  title: 'Explore public reports',
+  description:
+    'Browse, filter, and map public civic infrastructure reports across Nigeria by category, status, state, and LGA.',
+  path: '/reports',
+});
 
 export function ExploreReportsPage() {
+  useDocumentSeo(EXPLORE_SEO);
   const [searchParams, setSearchParams] = useSearchParams();
   const navigate = useNavigate();
 
@@ -21,6 +39,7 @@ export function ExploreReportsPage() {
   const [category, setCategory] = useState(searchParams.get('category') || '');
   const [status, setStatus] = useState(searchParams.get('status') || '');
   const [stateFilter, setStateFilter] = useState(searchParams.get('state') || '');
+  const [lgaFilter, setLgaFilter] = useState(searchParams.get('lga') || '');
   const [sortBy, setSortBy] = useState('recent');
   const [viewMode, setViewMode] = useState('split');
   const [page, setPage] = useState(1);
@@ -33,10 +52,25 @@ export function ExploreReportsPage() {
   const [categories, setCategories] = useState([]);
   const [categoriesError, setCategoriesError] = useState(false);
 
+  // Live State/LGA facets from visible backend reports.
+  const [liveLocations, setLiveLocations] = useState([]);
+  const [locationsLive, setLocationsLive] = useState(false);
+
+  // Map markers come from the dedicated lightweight map endpoint so the map
+  // is not limited to the current page of the list.
+  const [mapReports, setMapReports] = useState([]);
+  const [markersLoading, setMarkersLoading] = useState(false);
+  const [markersError, setMarkersError] = useState(null);
+  const [markersTruncated, setMarkersTruncated] = useState(false);
+  const [markersTotal, setMarkersTotal] = useState(null);
+
   const [activeMapReportId, setActiveMapReportId] = useState(null);
+  const [focusRequest, setFocusRequest] = useState(null);
 
   const abortRef = useRef(null);
+  const markersAbortRef = useRef(null);
   const lastRequestKey = useRef('');
+  const lastMarkersKey = useRef('');
 
   useEffect(() => {
     const qParam = searchParams.get('q') || searchParams.get('search') || '';
@@ -44,6 +78,7 @@ export function ExploreReportsPage() {
     setCategory(searchParams.get('category') || '');
     setStatus(searchParams.get('status') || '');
     setStateFilter(searchParams.get('state') || '');
+    setLgaFilter(searchParams.get('lga') || '');
   }, [searchParams]);
 
   const fetchCategories = useCallback(async () => {
@@ -61,15 +96,58 @@ export function ExploreReportsPage() {
     fetchCategories();
   }, [fetchCategories]);
 
+  const fetchLocations = useCallback(async () => {
+    try {
+      const data = await reportsApi.locations();
+      const mapped = mapLocationsFromApi(data);
+      setLiveLocations(mapped);
+      setLocationsLive(mapped.length > 0);
+    } catch {
+      // Graceful fallback: static supported states remain available and all
+      // State/LGA selections are still sent to the backend as filters.
+      setLiveLocations([]);
+      setLocationsLive(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    fetchLocations();
+  }, [fetchLocations]);
+
+  const locationOptions = useMemo(
+    () => buildLocationFilterOptions(liveLocations, NIGERIAN_STATES, stateFilter),
+    [liveLocations, stateFilter]
+  );
+
+  const selectedStateOption = useMemo(
+    () => locationOptions.find((option) => option.name === stateFilter) || null,
+    [locationOptions, stateFilter]
+  );
+
+  const lgaOptions = useMemo(() => {
+    const lgas = selectedStateOption?.lgas || [];
+    if (lgaFilter && !lgas.some((item) => item.name === lgaFilter)) {
+      return [{ name: lgaFilter, count: null }, ...lgas];
+    }
+    return lgas;
+  }, [selectedStateOption, lgaFilter]);
+
   const fetchReports = useCallback(async () => {
-    const filters = { search: query, category, status, state: stateFilter, lga: '', sortBy };
+    const filters = {
+      search: query,
+      category,
+      status,
+      state: stateFilter,
+      lga: lgaFilter,
+      sortBy,
+    };
     const params = buildReportListParams(filters, page);
     const requestKey = params.toString();
 
     // Deduplicate identical requests. A sort-only change does not alter the
     // request params (ordering is always -created_at; supported/urgent sorts
     // are applied client-side), so it must not abort an in-flight request or
-    // reset loading — doing so previously left the page stuck in a loading
+    // reset loading - doing so previously left the page stuck in a loading
     // state when a sort change raced an active fetch.
     if (requestKey === lastRequestKey.current) {
       return;
@@ -113,28 +191,85 @@ export function ExploreReportsPage() {
         setIsLoading(false);
       }
     }
-  }, [query, category, status, stateFilter, sortBy, page]);
+  }, [query, category, status, stateFilter, lgaFilter, sortBy, page]);
+
+  const fetchMapMarkers = useCallback(async () => {
+    const params = buildMapMarkersParams(
+      { search: query, category, status, state: stateFilter, lga: lgaFilter },
+      { limit: MAP_MARKER_LIMIT }
+    );
+    const requestKey = new URLSearchParams(params).toString();
+    if (requestKey === lastMarkersKey.current) {
+      return;
+    }
+    lastMarkersKey.current = requestKey;
+
+    if (markersAbortRef.current) {
+      markersAbortRef.current.abort();
+    }
+    const controller = new AbortController();
+    markersAbortRef.current = controller;
+
+    setMarkersLoading(true);
+    setMarkersError(null);
+    try {
+      const data = await reportsApi.mapMarkers(params);
+      if (controller.signal.aborted) return;
+      const markers = Array.isArray(data.markers)
+        ? data.markers
+            .map(mapReportMarkerFromApi)
+            .filter((marker) => getReportCoordinates(marker))
+        : [];
+      setMapReports(markers);
+      setMarkersTruncated(Boolean(data.truncated));
+      setMarkersTotal(Number.isFinite(data.count) ? data.count : markers.length);
+    } catch (err) {
+      if (err.name === 'AbortError' || controller.signal.aborted) return;
+      setMarkersError(err.message || 'Failed to load map markers.');
+      setMapReports([]);
+      setMarkersTruncated(false);
+      setMarkersTotal(null);
+    } finally {
+      if (!controller.signal.aborted) {
+        setMarkersLoading(false);
+      }
+    }
+  }, [query, category, status, stateFilter, lgaFilter]);
 
   useEffect(() => {
     setPage(1);
-  }, [query, category, status, stateFilter]);
+  }, [query, category, status, stateFilter, lgaFilter]);
 
   useEffect(() => {
     fetchReports();
   }, [fetchReports]);
 
+  useEffect(() => {
+    if (viewMode === 'list') return;
+    fetchMapMarkers();
+  }, [fetchMapMarkers, viewMode]);
+
   const displayedReports = sortReportsClientSide(reports, sortBy);
+
+  const handleRetryMarkers = () => {
+    lastMarkersKey.current = '';
+    fetchMapMarkers();
+  };
 
   const handleReset = () => {
     setQuery('');
     setCategory('');
     setStatus('');
     setStateFilter('');
+    setLgaFilter('');
     setSortBy('recent');
     setPage(1);
     setSearchParams({});
     lastRequestKey.current = '';
+    lastMarkersKey.current = '';
     setError(null);
+    setMarkersError(null);
+    setActiveMapReportId(null);
   };
 
   const handleRetry = () => {
@@ -142,8 +277,39 @@ export function ExploreReportsPage() {
     fetchReports();
   };
 
+  const handleStateFilterChange = (nextState) => {
+    setStateFilter(nextState);
+    setLgaFilter('');
+  };
+
+  const handleMapSelectReport = (report) => {
+    setActiveMapReportId(report.id);
+  };
+
+  const handleLocateReport = (report) => {
+    if (!getReportCoordinates(report)) return;
+    setActiveMapReportId(report.id);
+    setFocusRequest((previous) => ({
+      id: report.id,
+      nonce: (previous?.nonce || 0) + 1,
+    }));
+    if (viewMode === 'list') {
+      setViewMode('split');
+    }
+    window.setTimeout(() => {
+      const mapPanel = document.getElementById('explore-map-panel');
+      if (mapPanel && typeof mapPanel.scrollIntoView === 'function') {
+        mapPanel.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      }
+    }, 0);
+  };
+
+  const handleOpenMapReport = (report) => {
+    navigate(`/reports/${report.id}`);
+  };
+
   const hasResults = displayedReports.length > 0;
-  const hasFilters = Boolean(query || category || status || stateFilter);
+  const hasFilters = Boolean(query || category || status || stateFilter || lgaFilter);
 
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 space-y-6">
@@ -165,6 +331,7 @@ export function ExploreReportsPage() {
           <button
             type="button"
             onClick={() => setViewMode('split')}
+            aria-pressed={viewMode === 'split'}
             className={`px-3 py-1.5 rounded text-xs font-semibold inline-flex items-center gap-1.5 transition-colors ${
               viewMode === 'split'
                 ? 'bg-[#102A43] text-white dark:bg-[#35B8A9] dark:text-[#101820]'
@@ -177,6 +344,7 @@ export function ExploreReportsPage() {
           <button
             type="button"
             onClick={() => setViewMode('list')}
+            aria-pressed={viewMode === 'list'}
             className={`px-3 py-1.5 rounded text-xs font-semibold inline-flex items-center gap-1.5 transition-colors ${
               viewMode === 'list'
                 ? 'bg-[#102A43] text-white dark:bg-[#35B8A9] dark:text-[#101820]'
@@ -188,6 +356,7 @@ export function ExploreReportsPage() {
           <button
             type="button"
             onClick={() => setViewMode('map')}
+            aria-pressed={viewMode === 'map'}
             className={`px-3 py-1.5 rounded text-xs font-semibold inline-flex items-center gap-1.5 transition-colors ${
               viewMode === 'map'
                 ? 'bg-[#102A43] text-white dark:bg-[#35B8A9] dark:text-[#101820]'
@@ -275,13 +444,19 @@ export function ExploreReportsPage() {
             <select
               id="explore-state"
               value={stateFilter}
-              onChange={(e) => setStateFilter(e.target.value)}
+              onChange={(e) => handleStateFilterChange(e.target.value)}
+              title={
+                locationsLive
+                  ? 'State options reflect visible reports'
+                  : 'Live report locations unavailable; showing supported states'
+              }
               className="w-full h-10 px-3 rounded border border-[#CBD5E1] dark:border-[#30414D] bg-[#F5F7F8] dark:bg-[#101820] text-sm text-[#102A43] dark:text-[#F2F6F8]"
             >
               <option value="">All locations</option>
-              {NIGERIAN_STATES.map((st) => (
+              {locationOptions.map((st) => (
                 <option key={st.name} value={st.name}>
                   {st.name}
+                  {Number.isFinite(st.count) ? ` (${st.count})` : ''}
                 </option>
               ))}
             </select>
@@ -299,6 +474,30 @@ export function ExploreReportsPage() {
             </button>
           </div>
         </div>
+
+        {stateFilter && lgaOptions.length > 0 && (
+          <div className="grid grid-cols-1 md:grid-cols-12 gap-3 pt-1">
+            <div className="md:col-span-3 md:col-start-4">
+              <label htmlFor="explore-lga" className="sr-only">
+                Filter by Local Government Area
+              </label>
+              <select
+                id="explore-lga"
+                value={lgaFilter}
+                onChange={(e) => setLgaFilter(e.target.value)}
+                className="w-full h-10 px-3 rounded border border-[#CBD5E1] dark:border-[#30414D] bg-[#F5F7F8] dark:bg-[#101820] text-sm text-[#102A43] dark:text-[#F2F6F8]"
+              >
+                <option value="">All LGAs in {stateFilter}</option>
+                {lgaOptions.map((item) => (
+                  <option key={item.name} value={item.name}>
+                    {item.name}
+                    {Number.isFinite(item.count) ? ` (${item.count})` : ''}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+        )}
 
         <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-[#E2E8F0] dark:border-[#30414D] text-xs text-[#64748B] dark:text-[#A6B4BF]">
           <span className="tabular-nums">
@@ -350,17 +549,21 @@ export function ExploreReportsPage() {
           onAction={hasFilters ? handleReset : undefined}
         />
       ) : viewMode === 'map' ? (
-        <InteractiveMapPanel
-          reports={displayedReports}
-          selectedState={stateFilter}
-          onSelectState={setStateFilter}
-          activeReportId={activeMapReportId}
-          onSelectReport={(rep) => {
-            setActiveMapReportId(rep.id);
-            navigate(`/reports/${rep.id}`);
-          }}
-          heightClass="h-[420px]"
-        />
+        <div id="explore-map-panel">
+          <InteractiveMapPanel
+            reports={mapReports}
+            activeReportId={activeMapReportId}
+            onSelectReport={handleMapSelectReport}
+            onOpenReport={handleOpenMapReport}
+            focusRequest={focusRequest}
+            markersLoading={markersLoading}
+            markersError={markersError}
+            onRetryMarkers={handleRetryMarkers}
+            markersTruncated={markersTruncated}
+            markersTotal={markersTotal}
+            heightClass="h-[480px] sm:h-[540px]"
+          />
+        </div>
       ) : (
         <div
           className={`grid grid-cols-1 ${
@@ -373,12 +576,21 @@ export function ExploreReportsPage() {
                 viewMode === 'list' ? 'md:grid-cols-2 lg:grid-cols-3' : 'md:grid-cols-2'
               } gap-4`}
             >
-              {displayedReports.map((report) => (
-                <ReportCard
-                  key={report.id}
-                  report={report}
-                />
-              ))}
+              {displayedReports.map((report) => {
+                const canLocate = Boolean(getReportCoordinates(report));
+                return (
+                  <div key={report.id} id={`explore-report-card-${report.id}`}>
+                    <ReportCard
+                      report={report}
+                      active={
+                        activeMapReportId != null &&
+                        String(activeMapReportId) === String(report.id)
+                      }
+                      onLocate={canLocate ? handleLocateReport : null}
+                    />
+                  </div>
+                );
+              })}
             </div>
 
             {pagination.total_pages > 1 && (
@@ -407,16 +619,18 @@ export function ExploreReportsPage() {
           </div>
 
           {viewMode === 'split' && (
-            <div className="lg:col-span-5 lg:sticky lg:top-20">
+            <div id="explore-map-panel" className="lg:col-span-5 lg:sticky lg:top-20">
               <InteractiveMapPanel
-                reports={displayedReports}
-                selectedState={stateFilter}
-                onSelectState={setStateFilter}
+                reports={mapReports}
                 activeReportId={activeMapReportId}
-                onSelectReport={(rep) => {
-                  setActiveMapReportId(rep.id);
-                  navigate(`/reports/${rep.id}`);
-                }}
+                onSelectReport={handleMapSelectReport}
+                onOpenReport={handleOpenMapReport}
+                focusRequest={focusRequest}
+                markersLoading={markersLoading}
+                markersError={markersError}
+                onRetryMarkers={handleRetryMarkers}
+                markersTruncated={markersTruncated}
+                markersTotal={markersTotal}
               />
             </div>
           )}
