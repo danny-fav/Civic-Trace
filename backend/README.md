@@ -37,6 +37,7 @@ This installs:
 - **python-decouple** — environment variable configuration
 - **Pillow** — image validation for report photo uploads
 
+- **cloudinary** - optional Cloudinary persistent media storage (HTTPS URLs, used when `CLOUDINARY_*` env vars are set)
 - **django-storages[s3]** - S3-compatible persistent media storage (with boto3)
 - **sentry-sdk[django]** - optional error tracking (no-op when `SENTRY_DSN` unset)
 - **redis** - optional shared cache for DRF throttling across workers
@@ -172,6 +173,43 @@ runbook. Key backend additions:
   `../scripts/backup_postgres.sh` / `restore_postgres.sh`, and updated
   `render.yaml` health check + environment placeholders.
 
+## Deterministic Triage & AI Copilot (Phases 9-10)
+
+- **Deterministic triage (`core/triage.py`)**: every non-hidden report gets an
+  explainable 0-100 impact score from severity wording, supporters, nearby
+  cluster size, recency, SLA pressure, and category urgency. Suggested priority
+  bands are `Critical` (>=70), `High` (>=45), `Medium` (>=22), otherwise `Low`
+  (mapped to report priorities `Critical`/`High`/`Normal`/`Low`). Reports in
+  the same category within 500 m and 45 days form a `ReportCluster`; reports
+  without coordinates are still scored but not clustered. Apply/override
+  decisions are stored in `ReportTriageDecision`. Triage refreshes on create,
+  edit, support toggle, assignment, and status changes; failures are logged
+  and never block the primary request.
+- **Management commands**:
+  `python manage.py refresh_triage --limit 200` (backfill/scheduled refresh)
+  and `python manage.py generate_ai_suggestions --limit 100 [--report ID] [--force] [--dry-run]`.
+- **AI copilot (`core/ai.py`, optional)**: disabled by default
+  (`AI_ENABLED=False`). The `heuristic` provider works offline and uses
+  deterministic keyword rules; the OpenAI-compatible provider (including Groq
+  via `AI_PROVIDER=groq`, base URL `https://api.groq.com/openai/v1`) uses
+  `AI_API_BASE_URL`, `AI_API_KEY`, `AI_MODEL`, `AI_TIMEOUT_SECONDS`, and
+  `AI_MAX_OUTPUT_TOKENS`. Provider failures fall back to the heuristic with
+  logging. `AI_SHADOW_MODE=True` records suggestions for evaluation without
+  allowing acceptance; assist mode (`AI_SHADOW_MODE=False`) enables human
+  accept/reject. Suggestions are advisory only: accepting a category updates
+  the report category, accepting a priority updates priority and records a
+  triage decision, and all review decisions are audited.
+- **Privacy**: the context builder sends only title, capped description,
+  category, state/LGA, rounded coordinates, age, support/cluster counts, and
+  status; reporter identity, email, reference, and exact coordinates are
+  excluded, and report text is treated as untrusted data.
+- **Endpoints**: triage overview/detail/refresh/apply under
+  `admin/triage/` and `authority/triage/`; AI status and per-report
+  `ai-suggestions/` (GET/POST) plus `.../ai-suggestions/<suggestion_id>/decision/`
+  under both admin and authority scopes. AI suggestion generation is throttled
+  to 20 requests/hour per user; authority scope is limited to the assigned
+  organization and hidden reports are excluded.
+
 ---
 
 ```
@@ -189,7 +227,7 @@ backend/
 │   ├── management/
 │   │   └── commands/
 │   │       └── bootstrap_admin.py  # Bootstrap initial platform admin
-│   ├── migrations/      # Schema migrations (through 0012_organization_review_note_organization_reviewed_at_and_more)
+│   ├── migrations/      # Schema migrations (through 0013_reportcluster_reporttriage_reporttriagedecision_and_more)
 │   ├── models.py        # User, Organization, onboarding claims, reset tokens, categories, reports, photos/evidence, history, notifications, comments, support, flags
 │   ├── permissions.py   # IsResident, IsAuthority, IsPlatformAdmin, report-scope helpers
 │   ├── serializers.py   # Validation + public/admin/authority representations
@@ -211,9 +249,9 @@ backend/
 | Public organizations & onboarding | `organizations/approved/` (public safe list), `organizations/onboarding/` (request new org or claim approved org), `organizations/onboarding/mine/` (own requests/claims) |
 | Categories | `categories/` (GET public active list; admin `?include_inactive=1`; POST admin create), `categories/<id>/` (PATCH admin edit/activate/deactivate) |
 | Reports | `reports/` (GET public list, POST resident create; filters `category/status/state/lga/search/bbox`), `reports/map/` (GET public lightweight markers, same filters + `bbox` + `limit`), `reports/locations/` (GET live State/LGA facets), `reports/mine/`, `reports/<id>/` (GET detail, PATCH owner edit), `reports/<id>/photos/`, `reports/<id>/comments/`, `reports/<id>/support/`, `reports/<id>/flag/` |
-| Authority | `authority/organization/` (signed-in authority's agency profile), `authority/analytics/` + `authority/analytics/export/` (org-scoped summary + CSV), `authority/reports/`, `authority/reports/activity/`, `authority/reports/<id>/status/`, `authority/reports/<id>/resolution-evidence/` |
+| Authority | `authority/organization/` (signed-in authority's agency profile), `authority/analytics/` + `authority/analytics/export/` (org-scoped summary + CSV), `authority/triage/` (impact overview + clusters), `authority/ai/status/`, `authority/reports/`, `authority/reports/activity/`, `authority/reports/<id>/triage/` + `.../triage/refresh/` + `.../triage/apply/`, `authority/reports/<id>/ai-suggestions/` (GET/POST) + `.../ai-suggestions/<suggestion_id>/decision/`, `authority/reports/<id>/status/`, `authority/reports/<id>/resolution-evidence/` |
 | Notifications | `notifications/`, `notifications/unread-count/`, `notifications/read-all/`, `notifications/<id>/read/` (recipient-scoped, authenticated) |
-| Admin reports | `admin/analytics/` + `admin/analytics/export/` (platform summary + CSV), `admin/reports/flags/` (status filter), `admin/reports/flags/<id>/` (resolve/dismiss + optional hide), `admin/reports/<id>/visibility/` (hide/restore), `admin/reports/moderation-history/`, `admin/reports/<id>/status/`, `admin/reports/<id>/assignment/` |
+| Admin reports | `admin/analytics/` + `admin/analytics/export/` (platform summary + CSV), `admin/triage/` (impact overview + clusters), `admin/ai/status/`, `admin/reports/flags/` (status filter), `admin/reports/flags/<id>/` (resolve/dismiss + optional hide), `admin/reports/<id>/visibility/` (hide/restore), `admin/reports/moderation-history/`, `admin/reports/<id>/status/`, `admin/reports/<id>/assignment/`, `admin/reports/<id>/triage/` + `.../triage/refresh/` + `.../triage/apply/`, `admin/reports/<id>/ai-suggestions/` (GET/POST) + `.../ai-suggestions/<suggestion_id>/decision/` |
 | Admin users | `admin/users/`, `admin/users/<id>/`, `.../status/`, `.../role/`, `.../profile/`, `.../organization/`, `.../audit-history/` |
 | Admin organizations | `admin/organizations/`, `admin/organizations/<id>/`, `admin/organizations/<id>/approval/`, `admin/organization-claims/`, `admin/organization-claims/<id>/` |
 
@@ -231,6 +269,7 @@ backend/
 - **Resolution evidence & transparency**: assigned-organization authority staff can upload up to 4 validated evidence photos (5 MB, JPEG/PNG/WebP) once a report is `Resolved`; public report detail exposes resolution photos, a safe role-labeled status timeline, and category SLA hours; authority profile endpoint returns the user's agency details.
 - **Analytics & CSV export**: `core/analytics.py` builds role-scoped analytics payloads without reporter PII: totals/resolution rate/supporters, status and category mixes, resolution time (average/median/per-category), SLA buckets (met, breached, overdue, at-risk, on-track, closed, untracked, breach total, met rate), trailing monthly creation/resolution trends (`months` 1–24, default 6), and top-10 State/LGA hotspots. Admin endpoints aggregate every report; authority endpoints are restricted to the signed-in user's organization and exclude hidden reports. CSV exports include report metadata/coordinates/supporters/created/resolved/SLA state with attachment headers, `nosniff`, and formula-injection neutralisation.
 - **Production hardening & observability (Phase 8)**: structured JSON logs + `X-Request-ID` correlation; optional Sentry (backend via `sentry-sdk[django]`, frontend loader script); liveness (`health/`) and DB readiness (`health/ready/`) probes; S3-compatible persistent media storage + opt-in local media serving; optional Redis shared cache with report-create (10/hour/user) and upload (60/hour/user) throttles plus reviewed auth/community limits; SMTP email timeout/failure logging; production system checks (`core/checks.py`); Docker/Compose stack, backup/restore scripts, deployment runbook and launch checklist.
+- **Deterministic triage & AI copilot (Phases 9-10)**: explainable impact scoring, priority bands, nearby same-category clustering, scoped triage overview/detail/apply endpoints with audit trail; optional advisory AI suggestions (disabled/heuristic/OpenAI-compatible) with anonymised context, strict JSON validation, heuristic fallback, shadow/assist modes, human accept/reject decisions, throttling, and `refresh_triage`/`generate_ai_suggestions` management commands.
 - **Frontend integration**: React 19 + Vite + React Router + Tailwind v4 at `../civic-trace-main/` consumes the live API through `src/services/civicService.js`.
 
 Remaining work is tracked in [`../PHASES.md`](../PHASES.md).

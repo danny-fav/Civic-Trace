@@ -990,3 +990,125 @@ export const analyticsApi = {
       'civictrace-organization-reports.csv'
     ),
 };
+
+/* ---------------------------------------------------------------- */
+/*  Deterministic triage (Phase 9)                                  */
+/* ---------------------------------------------------------------- */
+
+/**
+ * Explainable impact scoring, clustering, and priority suggestions.
+ * Admin scope covers all non-hidden reports; authority scope is enforced
+ * server-side to reports assigned to the caller's organization.
+ */
+export const triageApi = {
+  adminOverview: (params = {}, authToken = null) =>
+    request(buildAnalyticsPath('/admin/triage/', params), {
+      method: 'GET',
+      authToken,
+    }),
+
+  authorityOverview: (params = {}, authToken = null) =>
+    request(buildAnalyticsPath('/authority/triage/', params), {
+      method: 'GET',
+      authToken,
+    }),
+
+  adminReport: (reportId, authToken = null) =>
+    request(`/admin/reports/${reportId}/triage/`, {
+      method: 'GET',
+      authToken,
+    }),
+
+  authorityReport: (reportId, authToken = null) =>
+    request(`/authority/reports/${reportId}/triage/`, {
+      method: 'GET',
+      authToken,
+    }),
+
+  adminRefresh: (reportId, authToken = null) =>
+    request(`/admin/reports/${reportId}/triage/refresh/`, {
+      method: 'POST',
+      authToken,
+    }),
+
+  authorityRefresh: (reportId, authToken = null) =>
+    request(`/authority/reports/${reportId}/triage/refresh/`, {
+      method: 'POST',
+      authToken,
+    }),
+
+  adminApply: (reportId, payload, authToken = null) =>
+    request(`/admin/reports/${reportId}/triage/apply/`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+      authToken,
+    }),
+
+  authorityApply: (reportId, payload, authToken = null) =>
+    request(`/authority/reports/${reportId}/triage/apply/`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+      authToken,
+    }),
+};
+
+/* ---------------------------------------------------------------- */
+/*  AI triage copilot (Phase 10)                                    */
+/* ---------------------------------------------------------------- */
+
+/**
+ * Advisory AI suggestions. Generation (POST) is throttled server-side to
+ * 20 requests/hour per user; listing and human review decisions are not.
+ * Suggestions are never applied automatically.
+ */
+export const aiApi = {
+  adminStatus: (authToken = null) =>
+    request('/admin/ai/status/', { method: 'GET', authToken }),
+
+  authorityStatus: (authToken = null) =>
+    request('/authority/ai/status/', { method: 'GET', authToken }),
+
+  adminSuggestions: (reportId, authToken = null) =>
+    request(`/admin/reports/${reportId}/ai-suggestions/`, {
+      method: 'GET',
+      authToken,
+    }),
+
+  authoritySuggestions: (reportId, authToken = null) =>
+    request(`/authority/reports/${reportId}/ai-suggestions/`, {
+      method: 'GET',
+      authToken,
+    }),
+
+  adminGenerate: (reportId, authToken = null) =>
+    request(`/admin/reports/${reportId}/ai-suggestions/`, {
+      method: 'POST',
+      authToken,
+    }),
+
+  authorityGenerate: (reportId, authToken = null) =>
+    request(`/authority/reports/${reportId}/ai-suggestions/`, {
+      method: 'POST',
+      authToken,
+    }),
+
+  adminDecide: (reportId, suggestionId, payload, authToken = null) =>
+    request(
+      `/admin/reports/${reportId}/ai-suggestions/${suggestionId}/decision/`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+        authToken,
+      }
+    ),
+
+  authorityDecide: (reportId, suggestionId, payload, authToken = null) =>
+    request(
+      `/authority/reports/${reportId}/ai-suggestions/${suggestionId}/decision/`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+        authToken,
+      }
+    ),
+};

@@ -17,6 +17,8 @@ import { StatusBadge } from '../../components/StatusBadge.jsx';
 import { SafeImage } from '../../components/SafeImage.jsx';
 import { SlaBadge } from '../../components/SlaBadge.jsx';
 import { ReportTimeline } from '../../components/ReportTimeline.jsx';
+import { ReportTriageSummary } from '../../components/TriageSummaryCard.jsx';
+import { AiSuggestionsPanel } from '../../components/AiSuggestionsPanel.jsx';
 import { EmptyState, ErrorBanner, LoadingSkeleton } from '../../components/StateFeedback.jsx';
 import { useAppState } from '../../context/AppStateContext.jsx';
 import { authorityReportsApi, reportsApi } from '../../services/civicService.js';
@@ -78,6 +80,30 @@ export function AuthorityReportDetailPage() {
   const [evidenceUploading, setEvidenceUploading] = useState(false);
   const [evidenceError, setEvidenceError] = useState(null);
   const [evidenceSuccess, setEvidenceSuccess] = useState('');
+  const [triageRefreshKey, setTriageRefreshKey] = useState(0);
+
+  const handleTriagePriorityApplied = useCallback((newPriority) => {
+    if (!newPriority) return;
+    setReport((prev) => (prev ? { ...prev, priority: newPriority } : prev));
+  }, []);
+
+  const handleAiReportUpdated = useCallback((updated, response) => {
+    if (updated) {
+      setReport((prev) => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          ...(updated.priority ? { priority: updated.priority } : {}),
+          ...(updated.category_name ? { category: updated.category_name } : {}),
+          ...(updated.category_slug ? { categorySlug: updated.category_slug } : {}),
+        };
+      });
+    }
+    const applied = response?.applied;
+    if (applied === 'category' || applied === 'priority') {
+      setTriageRefreshKey((key) => key + 1);
+    }
+  }, []);
 
   useEffect(() => {
     return () => {
@@ -436,6 +462,21 @@ export function AuthorityReportDetailPage() {
               {updatedLabel && <span>Updated {updatedLabel}</span>}
             </div>
           </section>
+
+          <ReportTriageSummary
+            reportId={report.id}
+            accessToken={accessToken}
+            onPriorityApplied={handleTriagePriorityApplied}
+            refreshKey={triageRefreshKey}
+            scope="authority"
+          />
+
+          <AiSuggestionsPanel
+            scope="authority"
+            reportId={report.id}
+            accessToken={accessToken}
+            onReportUpdated={handleAiReportUpdated}
+          />
 
           {/* Submitted Photos */}
           <section className="bg-white dark:bg-[#192630] border border-[#E2E8F0] dark:border-[#30414D] rounded-lg p-6 space-y-4">

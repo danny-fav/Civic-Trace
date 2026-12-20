@@ -220,12 +220,45 @@ STORAGES = {
     },
 }
 
+# Optional Cloudinary persistent media storage (preferred when configured;
+# returns HTTPS delivery URLs without relying on local container disk).
+# Accepts either CLOUDINARY_URL or the three individual credentials.
+# Requires `cloudinary` (in requirements.txt).
+CLOUDINARY_URL = config("CLOUDINARY_URL", default="").strip()
+CLOUDINARY_CLOUD_NAME = config("CLOUDINARY_CLOUD_NAME", default="").strip()
+CLOUDINARY_API_KEY = config("CLOUDINARY_API_KEY", default="").strip()
+CLOUDINARY_API_SECRET = config("CLOUDINARY_API_SECRET", default="").strip()
+CLOUDINARY_FOLDER = config("CLOUDINARY_FOLDER", default="civictrace").strip("/")
+CLOUDINARY_CONFIGURED = bool(
+    CLOUDINARY_URL
+    or (CLOUDINARY_CLOUD_NAME and CLOUDINARY_API_KEY and CLOUDINARY_API_SECRET)
+)
+
 # Optional S3-compatible persistent media storage (AWS S3, DigitalOcean
 # Spaces, Cloudflare R2, MinIO, Wasabi, etc.). Set AWS_STORAGE_BUCKET_NAME
 # plus credentials (instance profile/IRSA also works when keys are omitted).
 # Requires `django-storages[s3]` (in requirements.txt).
 AWS_STORAGE_BUCKET_NAME = config("AWS_STORAGE_BUCKET_NAME", default="").strip()
-if AWS_STORAGE_BUCKET_NAME:
+if CLOUDINARY_CONFIGURED:
+    import cloudinary
+
+    if CLOUDINARY_URL:
+        cloudinary.config(cloudinary_url=CLOUDINARY_URL, secure=True)
+    else:
+        cloudinary.config(
+            cloud_name=CLOUDINARY_CLOUD_NAME,
+            api_key=CLOUDINARY_API_KEY,
+            api_secret=CLOUDINARY_API_SECRET,
+            secure=True,
+        )
+    STORAGES["default"] = {
+        "BACKEND": "core.storage.CloudinaryMediaStorage",
+        "OPTIONS": {
+            "folder": CLOUDINARY_FOLDER,
+            "secure": True,
+        },
+    }
+elif AWS_STORAGE_BUCKET_NAME:
     STORAGES["default"] = {
         "BACKEND": "storages.backends.s3.S3Storage",
         "OPTIONS": {
@@ -413,6 +446,37 @@ if SENTRY_DSN:
         traces_sample_rate=max(0.0, min(1.0, SENTRY_TRACES_SAMPLE_RATE)),
         send_default_pii=False,
     )
+
+# ---------------------------------------------------------------------------
+# Phase 10: Optional AI triage copilot
+# ---------------------------------------------------------------------------
+
+# AI suggestions are strictly optional and advisory. When disabled (the
+# default) endpoints report availability=false and generation is rejected;
+# the deterministic triage engine (Phase 9) keeps working independently.
+AI_ENABLED = config("AI_ENABLED", default=False, cast=bool)
+AI_PROVIDER = config("AI_PROVIDER", default="heuristic").strip().lower()
+_default_ai_base_url = (
+    "https://api.groq.com/openai/v1"
+    if AI_PROVIDER == "groq"
+    else "https://api.openai.com/v1"
+)
+AI_API_BASE_URL = config(
+    "AI_API_BASE_URL", default=_default_ai_base_url
+).strip().rstrip("/")
+AI_API_KEY = config("AI_API_KEY", default="").strip()
+AI_MODEL = config("AI_MODEL", default="gpt-4o-mini").strip()
+try:
+    AI_TIMEOUT_SECONDS = max(1, min(int(config("AI_TIMEOUT_SECONDS", default=15)), 120))
+except (TypeError, ValueError):
+    AI_TIMEOUT_SECONDS = 15
+try:
+    AI_MAX_OUTPUT_TOKENS = max(64, min(int(config("AI_MAX_OUTPUT_TOKENS", default=600)), 2000))
+except (TypeError, ValueError):
+    AI_MAX_OUTPUT_TOKENS = 600
+AI_MAX_DESCRIPTION_CHARS = 4000
+AI_SHADOW_MODE = config("AI_SHADOW_MODE", default=True, cast=bool)
+AI_MIN_CONFIDENCE = 0.35
 
 LOG_LEVEL = config("LOG_LEVEL", default="INFO").upper()
 LOGGING = {

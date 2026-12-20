@@ -1098,3 +1098,246 @@ def change_user_role(user, new_role, changed_by=None, reason=""):
             reason=reason,
         )
     return target
+
+
+# ---------------------------------------------------------------------------
+# Phase 9: Deterministic triage, clustering and impact scoring
+# ---------------------------------------------------------------------------
+
+TRIAGE_BAND_LOW = "Low"
+TRIAGE_BAND_MEDIUM = "Medium"
+TRIAGE_BAND_HIGH = "High"
+TRIAGE_BAND_CRITICAL = "Critical"
+
+TRIAGE_BAND_CHOICES = [
+    (TRIAGE_BAND_LOW, "Low"),
+    (TRIAGE_BAND_MEDIUM, "Medium"),
+    (TRIAGE_BAND_HIGH, "High"),
+    (TRIAGE_BAND_CRITICAL, "Critical"),
+]
+
+TRIAGE_DECISION_ACCEPTED = "accepted"
+TRIAGE_DECISION_OVERRIDDEN = "overridden"
+TRIAGE_DECISION_CHOICES = [
+    (TRIAGE_DECISION_ACCEPTED, "Accepted suggestion"),
+    (TRIAGE_DECISION_OVERRIDDEN, "Overridden"),
+]
+
+
+class ReportCluster(models.Model):
+    """Nearby same-category group of reports (deterministic, explainable).
+
+    Clusters are derived from report category, coordinates and a rolling
+    time window. Statistics are recomputed from visible member reports;
+    clusters with no remaining members are removed.
+    """
+
+    category = models.ForeignKey(
+        Category,
+        on_delete=models.CASCADE,
+        related_name="report_clusters",
+    )
+    state = models.CharField(max_length=100)
+    lga = models.CharField(max_length=100)
+    latitude = models.DecimalField(max_digits=9, decimal_places=6)
+    longitude = models.DecimalField(max_digits=9, decimal_places=6)
+    report_count = models.PositiveIntegerField(default=0)
+    supporter_count = models.PositiveIntegerField(default=0)
+    open_count = models.PositiveIntegerField(default=0)
+    first_reported_at = models.DateTimeField(null=True, blank=True)
+    last_reported_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-report_count", "-last_reported_at"]
+        indexes = [
+            models.Index(fields=["category", "-last_reported_at"]),
+            models.Index(fields=["category", "state", "lga"]),
+        ]
+
+    def __str__(self):
+        return (
+            f"Cluster {self.category.slug} @ {self.lga} "
+            f"({self.report_count} reports)"
+        )
+
+
+class ReportTriage(models.Model):
+    """Deterministic impact score and suggested priority for a report.
+
+    The factor list is a structured explanation so reviewers can see why
+    a priority was suggested. This is advisory only; humans apply/override
+    priority decisions, which are recorded in ReportTriageDecision.
+    """
+
+    report = models.OneToOneField(
+        Report,
+        on_delete=models.CASCADE,
+        related_name="triage",
+    )
+    cluster = models.ForeignKey(
+        ReportCluster,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="triage_entries",
+    )
+    score = models.PositiveSmallIntegerField(default=0)
+    band = models.CharField(
+        max_length=20,
+        choices=TRIAGE_BAND_CHOICES,
+        default=TRIAGE_BAND_LOW,
+    )
+    suggested_priority = models.CharField(
+        max_length=10,
+        choices=REPORT_PRIORITY_CHOICES,
+        default=REPORT_PRIORITY_NORMAL,
+    )
+    factors = models.JSONField(default=list, blank=True)
+    version = models.CharField(max_length=20, default="triage-v1")
+    computed_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-score", "-computed_at"]
+        indexes = [
+            models.Index(fields=["-score"]),
+            models.Index(fields=["band"]),
+        ]
+
+    def __str__(self):
+        return f"Triage {self.report.reference}: {self.score} ({self.band})"
+
+
+class ReportTriageDecision(models.Model):
+    """Audit record for accepting or overriding a suggested priority."""
+
+    report = models.ForeignKey(
+        Report,
+        on_delete=models.CASCADE,
+        related_name="triage_decisions",
+    )
+    actor = models.ForeignKey(
+        User,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="triage_decisions",
+    )
+    decision = models.CharField(max_length=20, choices=TRIAGE_DECISION_CHOICES)
+    previous_priority = models.CharField(
+        max_length=10, choices=REPORT_PRIORITY_CHOICES
+    )
+    suggested_priority = models.CharField(
+        max_length=10, choices=REPORT_PRIORITY_CHOICES
+    )
+    new_priority = models.CharField(
+        max_length=10, choices=REPORT_PRIORITY_CHOICES
+    )
+    score = models.PositiveSmallIntegerField(default=0)
+    note = models.CharField(max_length=255, blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at", "-id"]
+        indexes = [
+            models.Index(fields=["report", "-created_at"]),
+            models.Index(fields=["-created_at"]),
+        ]
+
+    def __str__(self):
+        return (
+            f"{self.decision} for {self.report.reference}: "
+            f"{self.previous_priority} -> {self.new_priority}"
+        )
+
+
+# ---------------------------------------------------------------------------
+# Phase 10: AI triage copilot suggestions
+# ---------------------------------------------------------------------------
+
+AI_SUGGESTION_CATEGORY = "category"
+AI_SUGGESTION_PRIORITY = "priority"
+AI_SUGGESTION_SUMMARY = "summary"
+AI_SUGGESTION_DUPLICATE = "duplicate"
+
+AI_SUGGESTION_KIND_CHOICES = [
+    (AI_SUGGESTION_CATEGORY, "Category"),
+    (AI_SUGGESTION_PRIORITY, "Priority"),
+    (AI_SUGGESTION_SUMMARY, "Summary"),
+    (AI_SUGGESTION_DUPLICATE, "Duplicate / nearby cluster"),
+]
+
+AI_SUGGESTION_STATUS_PENDING = "pending"
+AI_SUGGESTION_STATUS_ACCEPTED = "accepted"
+AI_SUGGESTION_STATUS_REJECTED = "rejected"
+AI_SUGGESTION_STATUS_SUPERSEDED = "superseded"
+
+AI_SUGGESTION_STATUS_CHOICES = [
+    (AI_SUGGESTION_STATUS_PENDING, "Pending review"),
+    (AI_SUGGESTION_STATUS_ACCEPTED, "Accepted"),
+    (AI_SUGGESTION_STATUS_REJECTED, "Rejected"),
+    (AI_SUGGESTION_STATUS_SUPERSEDED, "Superseded"),
+]
+
+AI_MODE_SHADOW = "shadow"
+AI_MODE_ASSIST = "assist"
+AI_MODE_CHOICES = [
+    (AI_MODE_SHADOW, "Shadow (advisory only)"),
+    (AI_MODE_ASSIST, "Assist (reviewable)"),
+]
+
+
+class ReportAISuggestion(models.Model):
+    """An AI-generated (or heuristic-generated) suggestion for a report.
+
+    Suggestions are advisory. Accepted/rejected decisions are recorded with
+    the reviewing user and a note. Reporter identity is never stored in
+    payload or rationale.
+    """
+
+    report = models.ForeignKey(
+        Report,
+        on_delete=models.CASCADE,
+        related_name="ai_suggestions",
+    )
+    kind = models.CharField(max_length=20, choices=AI_SUGGESTION_KIND_CHOICES)
+    suggested_value = models.CharField(max_length=200)
+    suggested_label = models.CharField(max_length=255, blank=True, default="")
+    confidence = models.FloatField(default=0.0)
+    rationale = models.TextField(blank=True, default="")
+    data = models.JSONField(default=dict, blank=True)
+    provider = models.CharField(max_length=50, default="heuristic")
+    model_name = models.CharField(max_length=100, blank=True, default="")
+    mode = models.CharField(
+        max_length=20, choices=AI_MODE_CHOICES, default=AI_MODE_SHADOW
+    )
+    status = models.CharField(
+        max_length=20,
+        choices=AI_SUGGESTION_STATUS_CHOICES,
+        default=AI_SUGGESTION_STATUS_PENDING,
+    )
+    reviewed_by = models.ForeignKey(
+        User,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="reviewed_ai_suggestions",
+    )
+    reviewed_at = models.DateTimeField(null=True, blank=True)
+    review_note = models.CharField(max_length=255, blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at", "-id"]
+        indexes = [
+            models.Index(fields=["report", "kind", "status"]),
+            models.Index(fields=["report", "-created_at"]),
+            models.Index(fields=["status"]),
+        ]
+
+    def __str__(self):
+        return (
+            f"AI {self.kind} suggestion for {self.report.reference}: "
+            f"{self.suggested_value} ({self.status})"
+        )

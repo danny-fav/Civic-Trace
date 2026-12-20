@@ -1,5 +1,6 @@
 """Tests for CivicTrace core API views."""
 
+import json
 import os
 import shutil
 import tempfile
@@ -27,6 +28,8 @@ from core.models import (
     OrganizationClaimRequest,
     PasswordResetToken,
     Report,
+    ReportAISuggestion,
+    ReportCluster,
     ReportComment,
     ReportCounter,
     ReportFlag,
@@ -35,6 +38,8 @@ from core.models import (
     ReportResolutionPhoto,
     ReportStatusHistory,
     ReportSupport,
+    ReportTriage,
+    ReportTriageDecision,
     User,
     UserOrganizationHistory,
     UserRoleHistory,
@@ -10661,3 +10666,1365 @@ class ProductionHardeningPhase8Tests(TestCase):
         self.assertEqual(payload["db_conn_max_age"], 600)
         self.assertEqual(payload["db_options"], {"sslmode": "require"})
         self.assertEqual(payload["version"], "8.0.0-test")
+
+
+
+# ===========================================================================
+# Phase 9: Deterministic triage, clustering and impact scoring
+# ===========================================================================
+
+
+class DeterministicTriagePhase9Tests(_ReportFixtureMixin, TestCase):
+    """Scoring, clustering, scoping, apply/override audit and freshness."""
+
+    def setUp(self):
+        super().setUp()
+        self.now = timezone.now()
+        self.drainage = Category.objects.create(
+            name="Drainage and flooding",
+            slug="drainage",
+            description="Flooding.",
+            sla_hours=36,
+            is_active=True,
+        )
+        self.org_b = Organization.objects.create(
+            name="Org B", code="ORGB", state="Oyo State"
+        )
+        self.auth_b_user = User.objects.create_user(
+            email="authority-b@example.com", password="SecurePass123!"
+        )
+        self.auth_b_user.role = "authority"
+        self.auth_b_user.organization = self.org_b
+        self.auth_b_user.save()
+        cache.clear()
+
+    def _make_report(self, reference, **overrides):
+        defaults = dict(
+            reference=reference,
+            title="Test report",
+            description="Description.",
+            category=self.category,
+            status="Submitted",
+            priority="Normal",
+            state="Lagos State",
+            lga="Ikeja",
+            location="Allen Avenue",
+            reporter=self.other_resident,
+            assigned_agency=self.org_a,
+        )
+        defaults.update(overrides)
+        return Report.objects.create(**defaults)
+
+    def test_severity_keyword_scoring_is_capped_and_deterministic(self):
+        from core import triage as triage_engine
+
+        text = "Building collapse with electrocution and fire; injured residents"
+        first = triage_engine.severity_score(text)
+        second = triage_engine.severity_score(text)
+        self.assertEqual(first, second)
+        self.assertEqual(first, 25)
+        self.assertEqual(triage_engine.severity_score("routine street issue"), 0)
+        self.assertEqual(
+            triage_engine.severity_keyword_matches("A fire and a collapse"),
+            [("collapse", 8), ("fire", 7)],
+        )
+
+    def test_band_and_priority_thresholds(self):
+        from core import triage as triage_engine
+
+        self.assertEqual(triage_engine.priority_for_score(0), "Low")
+        self.assertEqual(triage_engine.priority_for_score(21), "Low")
+        self.assertEqual(triage_engine.priority_for_score(22), "Normal")
+        self.assertEqual(triage_engine.priority_for_score(45), "High")
+        self.assertEqual(triage_engine.priority_for_score(70), "Critical")
+        self.assertEqual(triage_engine.band_for_score(22), "Medium")
+        self.assertEqual(triage_engine.band_for_score(45), "High")
+        self.assertEqual(triage_engine.band_for_score(70), "Critical")
+        self.assertEqual(triage_engine.band_for_score(10), "Low")
+
+    def test_impact_factors_sum_to_score_and_explain_each_factor(self):
+        from core import triage as triage_engine
+
+        report = self._make_report(
+            "CT-2026-2001",
+            title="Collapsed culvert causing flooding",
+            description="Residents are trapped and a child was injured.",
+            created_at=self.now - timedelta(hours=2),
+        )
+        # Force created_at in the past (auto_now_add overrides on create).
+        Report.objects.filter(pk=report.pk).update(
+            created_at=self.now - timedelta(hours=2)
+        )
+        report.refresh_from_db()
+        ReportSupport.objects.create(report=report, user=self.resident_user)
+        ReportSupport.objects.create(report=report, user=self.other_resident)
+        factors, score = triage_engine.compute_impact_factors(
+            report, cluster=None, now=self.now
+        )
+        self.assertEqual(len(factors), 6)
+        self.assertEqual(score, sum(item["value"] for item in factors))
+        keys = {item["key"] for item in factors}
+        self.assertEqual(
+            keys,
+            {
+                "severity",
+                "support",
+                "cluster",
+                "recency",
+                "sla_pressure",
+                "category_urgency",
+            },
+        )
+        values = {item["key"]: item for item in factors}
+        self.assertEqual(values["support"]["value"], 2)
+        self.assertEqual(values["recency"]["value"], 15)
+        self.assertEqual(values["category_urgency"]["value"], 4)
+        self.assertGreater(values["severity"]["value"], 15)
+        for item in factors:
+            self.assertIn("detail", item)
+            self.assertLessEqual(item["value"], item["max"])
+
+        factors_again, score_again = triage_engine.compute_impact_factors(
+            report, cluster=None, now=self.now
+        )
+        self.assertEqual(factors, factors_again)
+        self.assertEqual(score, score_again)
+
+    def test_closed_report_has_no_sla_pressure(self):
+        from core import triage as triage_engine
+
+        report = self._make_report(
+            "CT-2026-2002", status="Resolved", description="Fixed."
+        )
+        Report.objects.filter(pk=report.pk).update(
+            created_at=self.now - timedelta(hours=100)
+        )
+        report.refresh_from_db()
+        factors, _ = triage_engine.compute_impact_factors(
+            report, cluster=None, now=self.now
+        )
+        values = {item["key"]: item for item in factors}
+        self.assertEqual(values["sla_pressure"]["value"], 0)
+        self.assertIn("closed", values["sla_pressure"]["detail"].lower())
+
+    def test_nearby_same_category_reports_cluster(self):
+        from core import triage as triage_engine
+
+        first = self._make_report(
+            "CT-2026-2010",
+            latitude=6.595400,
+            longitude=3.353200,
+            title="Pothole on Main Street",
+        )
+        triage_a = triage_engine.refresh_report_triage(first, now=self.now)
+        self.assertIsNotNone(triage_a.cluster_id)
+        self.assertEqual(triage_a.cluster.report_count, 1)
+
+        second = self._make_report(
+            "CT-2026-2011",
+            latitude=6.595800,
+            longitude=3.353500,
+            title="Another pothole nearby",
+        )
+        triage_b = triage_engine.refresh_report_triage(second, now=self.now)
+        self.assertEqual(triage_b.cluster_id, triage_a.cluster_id)
+        triage_a.refresh_from_db()
+        self.assertEqual(triage_b.cluster.report_count, 2)
+        cluster_factor = {
+            item["key"]: item["value"] for item in triage_b.factors
+        }["cluster"]
+        self.assertEqual(cluster_factor, 3)
+
+        # Same location but a different category must not join the cluster.
+        flood = self._make_report(
+            "CT-2026-2012",
+            category=self.drainage,
+            latitude=6.595500,
+            longitude=3.353300,
+            title="Blocked drain",
+        )
+        triage_c = triage_engine.refresh_report_triage(flood, now=self.now)
+        self.assertNotEqual(triage_c.cluster_id, triage_a.cluster_id)
+        self.assertEqual(triage_c.cluster.report_count, 1)
+
+        # Same category but far away must not join either.
+        far = self._make_report(
+            "CT-2026-2013",
+            latitude=6.700000,
+            longitude=3.500000,
+            title="Far pothole",
+        )
+        triage_d = triage_engine.refresh_report_triage(far, now=self.now)
+        self.assertNotEqual(triage_d.cluster_id, triage_a.cluster_id)
+
+    def test_cluster_window_excludes_stale_clusters(self):
+        from core import triage as triage_engine
+
+        stale = self._make_report(
+            "CT-2026-2020",
+            latitude=7.000000,
+            longitude=4.000000,
+        )
+        Report.objects.filter(pk=stale.pk).update(
+            created_at=self.now - timedelta(days=60)
+        )
+        stale.refresh_from_db()
+        stale_triage = triage_engine.refresh_report_triage(stale, now=self.now)
+        fresh = self._make_report(
+            "CT-2026-2021",
+            latitude=7.000100,
+            longitude=4.000100,
+        )
+        fresh_triage = triage_engine.refresh_report_triage(fresh, now=self.now)
+        self.assertNotEqual(stale_triage.cluster_id, fresh_triage.cluster_id)
+
+    def test_hidden_report_leaves_cluster_and_restores(self):
+        from core import triage as triage_engine
+
+        first = self._make_report(
+            "CT-2026-2030", latitude=6.595400, longitude=3.353200
+        )
+        triage_engine.refresh_report_triage(first, now=self.now)
+        second = self._make_report(
+            "CT-2026-2031", latitude=6.595500, longitude=3.353300
+        )
+        triage_b = triage_engine.refresh_report_triage(second, now=self.now)
+        cluster_id = triage_b.cluster_id
+        self.assertEqual(triage_b.cluster.report_count, 2)
+
+        second.is_hidden = True
+        second.save(update_fields=["is_hidden"])
+        triage_b = triage_engine.refresh_report_triage(second, now=self.now)
+        self.assertIsNone(triage_b.cluster_id)
+        cluster = triage_engine.ReportCluster.objects.get(pk=cluster_id)
+        self.assertEqual(cluster.report_count, 1)
+
+        second.is_hidden = False
+        second.save(update_fields=["is_hidden"])
+        triage_b = triage_engine.refresh_report_triage(second, now=self.now)
+        self.assertEqual(triage_b.cluster_id, cluster_id)
+
+    def test_report_creation_and_support_toggle_refresh_triage(self):
+        from core.models import ReportTriage as TriageModel
+
+        # Remove the fixture report so reference allocation starts fresh.
+        self.report.delete()
+        self.client.force_authenticate(user=self.resident_user)
+        response = self.client.post(
+            reverse("report_list_create"),
+            data={
+                "title": "Exposed live wire on street",
+                "description": "A dangerous exposed wire is hanging near the school.",
+                "category": "roads",
+                "state": "Lagos State",
+                "lga": "Ikeja",
+                "location": "Main Street",
+                "latitude": 6.5954,
+                "longitude": 3.3532,
+            },
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        report_id = response.json()["id"]
+        triage = TriageModel.objects.get(report_id=report_id)
+        self.assertGreater(triage.score, 0)
+        self.assertEqual(len(triage.factors), 6)
+        support_before = {
+            f["key"]: f["value"] for f in triage.factors
+        }["support"]
+
+        self.client.force_authenticate(user=self.other_resident)
+        toggle = self.client.post(
+            reverse("report_support_toggle", args=[report_id])
+        )
+        self.assertEqual(toggle.status_code, status.HTTP_200_OK)
+        triage.refresh_from_db()
+        support_after = {
+            f["key"]: f["value"] for f in triage.factors
+        }["support"]
+        self.assertEqual(support_after, support_before + 1)
+
+    def test_triage_overview_is_scoped_and_excludes_hidden(self):
+        from core import triage as triage_engine
+
+        own = self._make_report(
+            "CT-2026-2040",
+            title="Collapsed bridge",
+            description="Collapsed bridge, injured residents.",
+            latitude=6.5954,
+            longitude=3.3532,
+        )
+        other = self._make_report(
+            "CT-2026-2041",
+            title="Other organization issue",
+            description="Fire outbreak.",
+            assigned_agency=self.org_b,
+            latitude=6.5955,
+            longitude=3.3533,
+        )
+        hidden = self._make_report(
+            "CT-2026-2042",
+            title="Hidden report",
+            description="Collapse and fire.",
+            is_hidden=True,
+        )
+        for report in (own, other, hidden):
+            triage_engine.refresh_report_triage(report, now=self.now)
+
+        self.client.force_authenticate(user=self.auth_user)
+        response = self.client.get(reverse("authority_triage_overview"))
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        body = response.json()
+        self.assertEqual(body["scope"], "organization")
+        references = [item["report"]["reference"] for item in body["top_reports"]]
+        self.assertIn("CT-2026-2040", references)
+        self.assertNotIn("CT-2026-2041", references)
+        self.assertNotIn("CT-2026-2042", references)
+        # Authority cluster payload is limited to its own org's reports.
+        for cluster in body["clusters"]:
+            self.assertEqual(cluster["report_count"], 1)
+            self.assertEqual(
+                [m["reference"] for m in cluster["members"]], ["CT-2026-2040"]
+            )
+
+        self.client.force_authenticate(user=self.admin_user)
+        admin_response = self.client.get(reverse("admin_triage_overview"))
+        self.assertEqual(admin_response.status_code, status.HTTP_200_OK)
+        admin_refs = [
+            item["report"]["reference"]
+            for item in admin_response.json()["top_reports"]
+        ]
+        self.assertIn("CT-2026-2040", admin_refs)
+        self.assertIn("CT-2026-2041", admin_refs)
+        self.assertNotIn("CT-2026-2042", admin_refs)
+        admin_clusters = {
+            c["report_count"]: c for c in admin_response.json()["clusters"]
+        }
+        self.assertIn(2, admin_clusters)
+
+    def test_triage_detail_hides_reporter_identity(self):
+        from core import triage as triage_engine
+
+        report = self._make_report(
+            "CT-2026-2050",
+            latitude=6.5954,
+            longitude=3.3532,
+            title="Burst water pipe",
+            description="Water is gushing out.",
+        )
+        triage_engine.refresh_report_triage(report, now=self.now)
+        self.client.force_authenticate(user=self.admin_user)
+        response = self.client.get(
+            reverse("admin_report_triage", args=[report.id])
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        body = response.json()
+        raw = response.content.decode("utf-8")
+        self.assertNotIn("resident2@example.com", raw)
+        self.assertNotIn("reporter", raw)
+        self.assertNotIn('"email"', raw)
+        self.assertEqual(body["score"], sum(f["value"] for f in body["factors"]))
+        self.assertEqual(body["report"]["reference"], "CT-2026-2050")
+        self.assertIsNotNone(body["cluster"])
+
+    def test_authority_triage_detail_scope(self):
+        report = self._make_report("CT-2026-2055")
+        self.client.force_authenticate(user=self.auth_user)
+        ok = self.client.get(reverse("authority_report_triage", args=[report.id]))
+        self.assertEqual(ok.status_code, status.HTTP_200_OK)
+        self.client.force_authenticate(user=self.auth_b_user)
+        denied = self.client.get(
+            reverse("authority_report_triage", args=[report.id])
+        )
+        self.assertEqual(denied.status_code, status.HTTP_403_FORBIDDEN)
+        self.client.force_authenticate(user=self.resident_user)
+        resident = self.client.get(
+            reverse("authority_report_triage", args=[report.id])
+        )
+        self.assertEqual(resident.status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_apply_and_override_priority_with_audit(self):
+        from core.models import ReportTriageDecision
+
+        report = self._make_report("CT-2026-2060")
+        self.client.force_authenticate(user=self.admin_user)
+        triage = self.client.get(
+            reverse("admin_report_triage", args=[report.id])
+        ).json()
+        suggested = triage["suggested_priority"]
+
+        applied = self.client.post(
+            reverse("admin_report_triage_apply", args=[report.id]),
+            data={"decision": "accept", "note": "Matches score."},
+            format="json",
+        )
+        self.assertEqual(applied.status_code, status.HTTP_200_OK)
+        body = applied.json()
+        self.assertEqual(body["decision"]["decision"], "accepted")
+        self.assertEqual(body["decision"]["new_priority"], suggested)
+        self.assertEqual(body["triage"]["current_priority"], suggested)
+        report.refresh_from_db()
+        self.assertEqual(report.priority, suggested)
+
+        override = self.client.post(
+            reverse("admin_report_triage_apply", args=[report.id]),
+            data={"decision": "override", "priority": "Critical", "note": "VIP visit."},
+            format="json",
+        )
+        self.assertEqual(override.status_code, status.HTTP_200_OK)
+        self.assertEqual(override.json()["decision"]["decision"], "overridden")
+        report.refresh_from_db()
+        self.assertEqual(report.priority, "Critical")
+        self.assertEqual(
+            ReportTriageDecision.objects.filter(report=report).count(), 2
+        )
+
+    def test_apply_validation_and_permissions(self):
+        report = self._make_report("CT-2026-2065")
+        self.client.force_authenticate(user=self.admin_user)
+        missing = self.client.post(
+            reverse("admin_report_triage_apply", args=[report.id]),
+            data={"decision": "override"},
+            format="json",
+        )
+        self.assertEqual(missing.status_code, status.HTTP_400_BAD_REQUEST)
+        invalid = self.client.post(
+            reverse("admin_report_triage_apply", args=[report.id]),
+            data={"decision": "override", "priority": "Urgent"},
+            format="json",
+        )
+        self.assertEqual(invalid.status_code, status.HTTP_400_BAD_REQUEST)
+
+        self.client.force_authenticate(user=self.auth_b_user)
+        denied = self.client.post(
+            reverse("authority_report_triage_apply", args=[report.id]),
+            data={"decision": "accept"},
+            format="json",
+        )
+        self.assertEqual(denied.status_code, status.HTTP_403_FORBIDDEN)
+        self.client.force_authenticate(user=self.resident_user)
+        resident = self.client.post(
+            reverse("admin_report_triage_apply", args=[report.id]),
+            data={"decision": "accept"},
+            format="json",
+        )
+        self.assertEqual(resident.status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_authority_can_apply_for_assigned_report(self):
+        report = self._make_report("CT-2026-2068")
+        self.client.force_authenticate(user=self.auth_user)
+        response = self.client.post(
+            reverse("authority_report_triage_apply", args=[report.id]),
+            data={"decision": "accept"},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        report.refresh_from_db()
+        self.assertEqual(report.priority, response.json()["decision"]["new_priority"])
+
+    def test_refresh_endpoint_and_management_command(self):
+        from io import StringIO
+
+        from django.core.management import call_command
+
+        report = self._make_report("CT-2026-2070")
+        self.client.force_authenticate(user=self.admin_user)
+        refreshed = self.client.post(
+            reverse("admin_report_triage_refresh", args=[report.id])
+        )
+        self.assertEqual(refreshed.status_code, status.HTTP_200_OK)
+        self.assertEqual(refreshed.json()["version"], "triage-v1")
+
+        out = StringIO()
+        call_command("refresh_triage", stdout=out)
+        self.assertIn("Refreshed triage", out.getvalue())
+
+    def test_report_edit_refreshes_triage(self):
+        report = self._make_report("CT-2026-2075", reporter=self.resident_user)
+        self.client.force_authenticate(user=self.resident_user)
+        response = self.client.patch(
+            reverse("report_detail_edit", args=[report.id]),
+            data={
+                "title": "Building collapse emergency",
+                "description": "Building collapse with trapped and injured residents.",
+            },
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        report.refresh_from_db()
+        self.assertGreater(report.triage.score, 0)
+        severity = {
+            f["key"]: f["value"] for f in report.triage.factors
+        }["severity"]
+        self.assertGreater(severity, 10)
+
+
+# ===========================================================================
+# Phase 10: AI triage copilot
+# ===========================================================================
+
+
+class _FakeAIResponse:
+    def __init__(self, payload):
+        self._payload = payload
+
+    def read(self):
+        if isinstance(self._payload, bytes):
+            return self._payload
+        return str(self._payload).encode("utf-8")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+
+class AITriageCopilotPhase10Tests(_ReportFixtureMixin, TestCase):
+    """AI suggestion generation, privacy, review, shadow mode and providers."""
+
+    def setUp(self):
+        super().setUp()
+        self.drainage = Category.objects.create(
+            name="Drainage and flooding",
+            slug="drainage",
+            description="Flooding.",
+            sla_hours=36,
+            is_active=True,
+        )
+        self.org_b = Organization.objects.create(
+            name="Org B", code="ORGB", state="Oyo State"
+        )
+        self.auth_b_user = User.objects.create_user(
+            email="authority-b@example.com", password="SecurePass123!"
+        )
+        self.auth_b_user.role = "authority"
+        self.auth_b_user.organization = self.org_b
+        self.auth_b_user.save()
+        self.assist_settings = override_settings(
+            AI_ENABLED=True,
+            AI_PROVIDER="heuristic",
+            AI_SHADOW_MODE=False,
+        )
+        self.assist_settings.enable()
+        self.addCleanup(self.assist_settings.disable)
+        cache.clear()
+
+    def _enable_ai(self):
+        # AI settings are enabled in setUp for every test in this class.
+        return None
+
+    def _prepare_drainage_report(self):
+        self.report.title = "Overflowing gutter causing flooding"
+        self.report.description = (
+            "A blocked gutter has flooded the entire street after every rain."
+        )
+        self.report.save()
+        return self.report
+
+    def test_ai_status_disabled_by_default_and_role_scoped(self):
+        with override_settings(AI_ENABLED=False):
+            self.client.force_authenticate(user=self.admin_user)
+            admin = self.client.get(reverse("admin_ai_status"))
+            self.assertEqual(admin.status_code, status.HTTP_200_OK)
+            self.assertFalse(admin.json()["enabled"])
+            self.assertFalse(admin.json()["available"])
+            self.assertEqual(admin.json()["scope"], "admin")
+
+            self.client.force_authenticate(user=self.auth_user)
+            authority = self.client.get(reverse("authority_ai_status"))
+            self.assertEqual(authority.status_code, status.HTTP_200_OK)
+            self.assertEqual(authority.json()["scope"], "authority")
+
+            self.client.force_authenticate(user=self.resident_user)
+            resident = self.client.get(reverse("admin_ai_status"))
+            self.assertEqual(resident.status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_generation_is_rejected_when_disabled(self):
+        with override_settings(AI_ENABLED=False):
+            self.client.force_authenticate(user=self.admin_user)
+            response = self.client.post(
+                reverse("admin_report_ai_suggestions", args=[self.report.id])
+            )
+            self.assertEqual(
+                response.status_code, status.HTTP_503_SERVICE_UNAVAILABLE
+            )
+            self.assertFalse(
+                ReportAISuggestion.objects.filter(report=self.report).exists()
+            )
+
+    def test_heuristic_generation_produces_category_priority_summary(self):
+        from core.ai import generate_ai_suggestions_for_report
+
+        self._enable_ai()
+        report = self._prepare_drainage_report()
+        created = generate_ai_suggestions_for_report(report)
+        kinds = {suggestion.kind for suggestion in created}
+        self.assertIn("category", kinds)
+        self.assertIn("priority", kinds)
+        self.assertIn("summary", kinds)
+        category = next(s for s in created if s.kind == "category")
+        self.assertEqual(category.suggested_value, "drainage")
+        self.assertEqual(category.suggested_label, "Drainage and flooding")
+        self.assertGreaterEqual(category.confidence, 0.45)
+        self.assertIn("gutter", category.rationale.lower())
+        self.assertEqual(category.provider, "heuristic")
+        self.assertEqual(category.mode, "assist")
+        self.assertEqual(category.status, "pending")
+        priority = next(s for s in created if s.kind == "priority")
+        self.assertIn(priority.suggested_value, {"Low", "Normal", "High", "Critical"})
+        summary = next(s for s in created if s.kind == "summary")
+        self.assertLessEqual(len(summary.suggested_value), 200)
+
+    def test_generate_endpoint_lists_and_returns_status(self):
+        self._enable_ai()
+        report = self._prepare_drainage_report()
+        self.client.force_authenticate(user=self.auth_user)
+        post = self.client.post(
+            reverse("authority_report_ai_suggestions", args=[report.id])
+        )
+        self.assertEqual(post.status_code, status.HTTP_201_CREATED)
+        body = post.json()
+        self.assertTrue(body["generated"])
+        self.assertTrue(body["ai"]["enabled"])
+        self.assertTrue(body["ai"]["available"])
+        self.assertGreaterEqual(len(body["suggestions"]), 2)
+        kinds = {item["kind"] for item in body["suggestions"]}
+        self.assertIn("category", kinds)
+        self.assertTrue(all(item["can_decide"] for item in body["suggestions"]))
+
+        get = self.client.get(
+            reverse("authority_report_ai_suggestions", args=[report.id])
+        )
+        self.assertEqual(get.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            len(get.json()["suggestions"]), len(body["suggestions"])
+        )
+
+    def test_shadow_mode_blocks_review(self):
+        self._enable_ai()
+        with override_settings(AI_SHADOW_MODE=True):
+            report = self._prepare_drainage_report()
+            self.client.force_authenticate(user=self.admin_user)
+            post = self.client.post(
+                reverse("admin_report_ai_suggestions", args=[report.id])
+            )
+            self.assertEqual(post.status_code, status.HTTP_201_CREATED)
+            body = post.json()
+            self.assertTrue(body["ai"]["shadow_mode"])
+            self.assertTrue(
+                all(item["mode"] == "shadow" for item in body["suggestions"])
+            )
+            self.assertTrue(
+                all(not item["can_decide"] for item in body["suggestions"])
+            )
+            suggestion = body["suggestions"][0]
+            decision = self.client.post(
+                reverse(
+                    "admin_report_ai_suggestion_decision",
+                    args=[report.id, suggestion["id"]],
+                ),
+                data={"decision": "accept"},
+                format="json",
+            )
+            self.assertEqual(decision.status_code, status.HTTP_400_BAD_REQUEST)
+            suggestion_row = ReportAISuggestion.objects.get(pk=suggestion["id"])
+            self.assertEqual(suggestion_row.status, "pending")
+
+    def test_accept_category_suggestion_updates_report(self):
+        self._enable_ai()
+        report = self._prepare_drainage_report()
+        self.client.force_authenticate(user=self.admin_user)
+        post = self.client.post(
+            reverse("admin_report_ai_suggestions", args=[report.id])
+        )
+        category = next(
+            item for item in post.json()["suggestions"] if item["kind"] == "category"
+        )
+        response = self.client.post(
+            reverse(
+                "admin_report_ai_suggestion_decision",
+                args=[report.id, category["id"]],
+            ),
+            data={"decision": "accept", "note": "Confirmed."},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        body = response.json()
+        self.assertEqual(body["applied"], "category")
+        self.assertEqual(body["report"]["category_slug"], "drainage")
+        self.assertEqual(body["suggestion"]["status"], "accepted")
+        self.assertEqual(
+            body["suggestion"]["reviewed_by_label"], "Platform administrator"
+        )
+        self.assertIsNotNone(body["triage"])
+        report.refresh_from_db()
+        self.assertEqual(report.category.slug, "drainage")
+
+        again = self.client.post(
+            reverse(
+                "admin_report_ai_suggestion_decision",
+                args=[report.id, category["id"]],
+            ),
+            data={"decision": "reject"},
+            format="json",
+        )
+        self.assertEqual(again.status_code, status.HTTP_409_CONFLICT)
+
+    def test_accept_priority_suggestion_updates_priority_and_audit(self):
+        from core.models import ReportTriageDecision
+
+        self._enable_ai()
+        self.client.force_authenticate(user=self.admin_user)
+        self.client.post(
+            reverse("admin_report_ai_suggestions", args=[self.report.id])
+        )
+        priority_item = ReportAISuggestion.objects.filter(
+            report=self.report, kind="priority", status="pending"
+        ).first()
+        response = self.client.post(
+            reverse(
+                "admin_report_ai_suggestion_decision",
+                args=[self.report.id, priority_item.id],
+            ),
+            data={"decision": "accept"},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        body = response.json()
+        self.assertEqual(body["applied"], "priority")
+        self.assertEqual(body["report"]["priority"], priority_item.suggested_value)
+        self.report.refresh_from_db()
+        self.assertEqual(self.report.priority, priority_item.suggested_value)
+        self.assertTrue(
+            ReportTriageDecision.objects.filter(report=self.report).exists()
+        )
+
+    def test_reject_suggestion_does_not_change_report(self):
+        self._enable_ai()
+        report = self._prepare_drainage_report()
+        self.client.force_authenticate(user=self.admin_user)
+        post = self.client.post(
+            reverse("admin_report_ai_suggestions", args=[report.id])
+        )
+        item = post.json()["suggestions"][0]
+        response = self.client.post(
+            reverse(
+                "admin_report_ai_suggestion_decision",
+                args=[report.id, item["id"]],
+            ),
+            data={"decision": "reject", "note": "Not relevant."},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        body = response.json()
+        self.assertEqual(body["applied"], "none")
+        self.assertEqual(body["suggestion"]["status"], "rejected")
+        self.assertEqual(body["suggestion"]["review_note"], "Not relevant.")
+        report.refresh_from_db()
+        self.assertEqual(report.category.slug, "roads")
+        self.assertEqual(report.priority, "Normal")
+
+    def test_regeneration_supersedes_pending_and_list_hides_superseded(self):
+        self._enable_ai()
+        report = self._prepare_drainage_report()
+        self.client.force_authenticate(user=self.admin_user)
+        first = self.client.post(
+            reverse("admin_report_ai_suggestions", args=[report.id])
+        ).json()["suggestions"]
+        second = self.client.post(
+            reverse("admin_report_ai_suggestions", args=[report.id])
+        ).json()["suggestions"]
+        self.assertEqual(
+            ReportAISuggestion.objects.filter(
+                report=report, status="superseded"
+            ).count(),
+            len(first),
+        )
+        listed = self.client.get(
+            reverse("admin_report_ai_suggestions", args=[report.id])
+        ).json()["suggestions"]
+        self.assertEqual(
+            {item["id"] for item in listed}, {item["id"] for item in second}
+        )
+
+    def test_anonymised_context_excludes_pii_and_exact_coordinates(self):
+        from core import ai as ai_engine
+
+        self.report.latitude = 6.5954123
+        self.report.longitude = 3.3532123
+        self.report.description = "Z" * (settings.AI_MAX_DESCRIPTION_CHARS + 500)
+        self.report.save()
+        context = ai_engine.build_report_context(self.report)
+        serialized = __import__("json").dumps(context)
+        self.assertNotIn("resident2@example.com", serialized)
+        self.assertNotIn("resident@example.com", serialized)
+        self.assertNotIn("CT-2026-0001", serialized)
+        self.assertNotIn("reporter", serialized)
+        self.assertNotIn("email", serialized)
+        self.assertNotIn('"id"', serialized)
+        self.assertNotIn("reference", serialized)
+        self.assertNotIn("latitude\": 6.5954123", serialized)
+        self.assertLessEqual(
+            len(context["description"]), settings.AI_MAX_DESCRIPTION_CHARS
+        )
+        self.assertEqual(
+            context["rounded_coordinates"],
+            {"latitude": 6.595, "longitude": 3.353},
+        )
+        self.assertIn("available_categories", context)
+
+    def test_openai_compatible_provider_parses_strict_json(self):
+        from core import ai as ai_engine
+
+        self._enable_ai()
+        report = self._prepare_drainage_report()
+        provider_content = __import__("json").dumps(
+            {
+                "suggestions": [
+                    {
+                        "kind": "category",
+                        "suggested_value": "drainage",
+                        "confidence": 2.5,
+                        "rationale": "Flooding words.",
+                    },
+                    {
+                        "kind": "priority",
+                        "suggested_value": "Urgent",
+                        "confidence": 0.9,
+                    },
+                    {
+                        "kind": "category",
+                        "suggested_value": "not-a-real-category",
+                        "confidence": 0.9,
+                    },
+                    {
+                        "kind": "summary",
+                        "suggested_value": "S" * 350,
+                        "confidence": -1,
+                        "rationale": "Summary.",
+                    },
+                    {"kind": "unknown", "suggested_value": "x"},
+                ]
+            }
+        )
+        api_body = __import__("json").dumps(
+            {"choices": [{"message": {"content": provider_content}}]}
+        ).encode("utf-8")
+        with override_settings(
+            AI_ENABLED=True,
+            AI_PROVIDER="openai",
+            AI_API_KEY="test-api-key",
+            AI_MODEL="test-model",
+            AI_SHADOW_MODE=False,
+        ):
+            with mock.patch(
+                "urllib.request.urlopen",
+                return_value=_FakeAIResponse(api_body),
+            ) as urlopen:
+                result = ai_engine.generate_suggestions(report)
+        self.assertEqual(result.provider, "openai")
+        self.assertEqual(result.model_name, "test-model")
+        kinds = [item["kind"] for item in result.suggestions]
+        self.assertEqual(kinds, ["category", "summary"])
+        category = result.suggestions[0]
+        self.assertEqual(category["suggested_value"], "drainage")
+        self.assertEqual(category["confidence"], 1.0)
+        self.assertEqual(category["suggested_label"], "Drainage and flooding")
+        summary = result.suggestions[1]
+        self.assertEqual(summary["confidence"], 0.0)
+        self.assertEqual(len(summary["suggested_value"]), 200)
+        sent = json.loads(urlopen.call_args[0][0].data.decode("utf-8"))
+        self.assertEqual(sent["model"], "test-model")
+        self.assertEqual(sent["temperature"], 0)
+        self.assertIn("untrusted data", sent["messages"][0]["content"])
+        self.assertNotIn("resident2@example.com", sent["messages"][1]["content"])
+
+    def test_provider_failure_falls_back_to_heuristic(self):
+        from core import ai as ai_engine
+
+        self._enable_ai()
+        report = self._prepare_drainage_report()
+        with override_settings(
+            AI_ENABLED=True, AI_PROVIDER="openai", AI_API_KEY="bad-key"
+        ):
+            with mock.patch(
+                "urllib.request.urlopen",
+                side_effect=ai_engine.urllib.error.URLError("network down"),
+            ):
+                result = ai_engine.generate_suggestions(report)
+        self.assertEqual(result.provider, "heuristic-fallback")
+        self.assertTrue(result.suggestions)
+
+    def test_ai_endpoints_enforce_authority_scope(self):
+        self._enable_ai()
+        other_report = Report.objects.create(
+            reference="CT-2026-3001",
+            title="Other org report",
+            description="Flooding gutter.",
+            category=self.category,
+            status="Submitted",
+            priority="Normal",
+            state="Oyo State",
+            lga="Ibadan North",
+            location="Other",
+            reporter=self.resident_user,
+            assigned_agency=self.org_b,
+        )
+        hidden_report = Report.objects.create(
+            reference="CT-2026-3002",
+            title="Hidden report",
+            description="Flooding gutter.",
+            category=self.category,
+            status="Submitted",
+            priority="Normal",
+            state="Lagos State",
+            lga="Ikeja",
+            location="Hidden",
+            reporter=self.resident_user,
+            assigned_agency=self.org_a,
+            is_hidden=True,
+        )
+        self.client.force_authenticate(user=self.auth_user)
+        unassigned = self.client.get(
+            reverse("authority_report_ai_suggestions", args=[other_report.id])
+        )
+        self.assertEqual(unassigned.status_code, status.HTTP_403_FORBIDDEN)
+        hidden = self.client.get(
+            reverse("authority_report_ai_suggestions", args=[hidden_report.id])
+        )
+        self.assertEqual(hidden.status_code, status.HTTP_404_NOT_FOUND)
+        self.client.force_authenticate(user=self.resident_user)
+        resident = self.client.get(
+            reverse("authority_report_ai_suggestions", args=[self.report.id])
+        )
+        self.assertEqual(resident.status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_authority_cannot_review_other_org_suggestion(self):
+        self._enable_ai()
+        self.client.force_authenticate(user=self.admin_user)
+        post = self.client.post(
+            reverse("admin_report_ai_suggestions", args=[self.report.id])
+        )
+        suggestion_id = post.json()["suggestions"][0]["id"]
+        self.client.force_authenticate(user=self.auth_b_user)
+        denied = self.client.post(
+            reverse(
+                "authority_report_ai_suggestion_decision",
+                args=[self.report.id, suggestion_id],
+            ),
+            data={"decision": "accept"},
+            format="json",
+        )
+        self.assertEqual(denied.status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_generate_command_and_dry_run(self):
+        from io import StringIO
+
+        from django.core.management import call_command
+        from django.core.management.base import CommandError
+
+        self._enable_ai()
+        report = self._prepare_drainage_report()
+        report_id = report.id
+
+        with override_settings(AI_ENABLED=False):
+            with self.assertRaises(CommandError):
+                call_command("generate_ai_suggestions", report=report_id)
+
+        before = ReportAISuggestion.objects.count()
+        out = StringIO()
+        call_command(
+            "generate_ai_suggestions",
+            report=report_id,
+            dry_run=True,
+            stdout=out,
+        )
+        self.assertEqual(ReportAISuggestion.objects.count(), before)
+        self.assertIn("drainage", out.getvalue())
+
+        out2 = StringIO()
+        call_command(
+            "generate_ai_suggestions",
+            report=report_id,
+            stdout=out2,
+        )
+        self.assertGreater(
+            ReportAISuggestion.objects.filter(report_id=report_id).count(), 0
+        )
+        self.assertIn("Saved", out2.getvalue())
+
+    def test_ai_generation_is_throttled_but_get_is_not(self):
+        self._enable_ai()
+        self.client.force_authenticate(user=self.admin_user)
+        url = reverse("admin_report_ai_suggestions", args=[self.report.id])
+        for _ in range(20):
+            response = self.client.post(url)
+            self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        throttled = self.client.post(url)
+        self.assertEqual(
+            throttled.status_code, status.HTTP_429_TOO_MANY_REQUESTS
+        )
+        listing = self.client.get(url)
+        self.assertEqual(listing.status_code, status.HTTP_200_OK)
+
+
+@override_settings(
+    STORAGES={
+        "default": {"BACKEND": "django.core.files.storage.FileSystemStorage"},
+        "staticfiles": {
+            "BACKEND": "django.contrib.staticfiles.storage.StaticFilesStorage"
+        },
+    }
+)
+class CategoryAdminTests(TestCase):
+    """Django admin registration and CRUD tests for issue categories."""
+
+    def setUp(self):
+        self.admin_user = User.objects.create_superuser(
+            email="category-admin@example.com",
+            password="AdminPass123!",
+        )
+        self.client.force_login(self.admin_user)
+
+    def test_category_is_registered_in_admin_index(self):
+        response = self.client.get(reverse("admin:index"))
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "/admin/core/category/")
+
+    def test_admin_can_add_and_edit_category(self):
+        add_url = reverse("admin:core_category_add")
+        self.assertEqual(self.client.get(add_url).status_code, 200)
+
+        add_response = self.client.post(
+            add_url,
+            {
+                "name": "Street Lighting",
+                "slug": "street-lighting",
+                "description": "Broken or missing public street lights.",
+                "sla_hours": 72,
+                "lead_agency": "State Public Works",
+                "is_active": "on",
+            },
+        )
+        self.assertEqual(add_response.status_code, 302)
+
+        category = Category.objects.get(name="Street Lighting")
+        self.assertEqual(category.slug, "street-lighting")
+        self.assertEqual(category.sla_hours, 72)
+        self.assertTrue(category.is_active)
+
+        change_url = reverse("admin:core_category_change", args=[category.pk])
+        self.assertEqual(self.client.get(change_url).status_code, 200)
+
+        change_response = self.client.post(
+            change_url,
+            {
+                "name": "Public Street Lighting",
+                "slug": "public-street-lighting",
+                "description": "Faulty, damaged, or absent street lights.",
+                "sla_hours": 48,
+                "lead_agency": "Local Council Works",
+                "is_active": "",
+            },
+        )
+        self.assertEqual(change_response.status_code, 302)
+
+        category.refresh_from_db()
+        self.assertEqual(category.name, "Public Street Lighting")
+        self.assertEqual(category.slug, "public-street-lighting")
+        self.assertEqual(
+            category.description, "Faulty, damaged, or absent street lights."
+        )
+        self.assertEqual(category.sla_hours, 48)
+        self.assertEqual(category.lead_agency, "Local Council Works")
+        self.assertFalse(category.is_active)
+
+
+class GroqProviderIntegrationTests(_ReportFixtureMixin, TestCase):
+    """Verify Groq works through the existing OpenAI-compatible provider."""
+
+    def setUp(self):
+        super().setUp()
+        self.drainage = Category.objects.create(
+            name="Drainage and flooding",
+            slug="drainage",
+            description="Flooding.",
+            sla_hours=36,
+            is_active=True,
+        )
+
+    def test_groq_status_and_provider_selection(self):
+        from core import ai as ai_engine
+
+        with override_settings(
+            AI_ENABLED=True,
+            AI_PROVIDER="groq",
+            AI_API_KEY="gsk_test_key",
+            AI_API_BASE_URL="https://api.groq.com/openai/v1",
+            AI_MODEL="openai/gpt-oss-20b",
+            AI_SHADOW_MODE=True,
+        ):
+            payload = ai_engine.ai_status_payload()
+            self.assertTrue(payload["enabled"])
+            self.assertTrue(payload["available"])
+            self.assertEqual(payload["configured_provider"], "groq")
+            self.assertEqual(payload["effective_provider"], "groq")
+            self.assertEqual(payload["model"], "openai/gpt-oss-20b")
+            self.assertTrue(payload["shadow_mode"])
+
+            provider = ai_engine.get_provider()
+            self.assertIsInstance(provider, ai_engine.OpenAICompatibleProvider)
+            self.assertEqual(provider.name, "groq")
+            self.assertEqual(provider.model_name, "openai/gpt-oss-20b")
+            self.assertEqual(provider.base_url, "https://api.groq.com/openai/v1")
+
+    def test_groq_missing_key_falls_back_to_heuristic(self):
+        from core import ai as ai_engine
+
+        with override_settings(
+            AI_ENABLED=True,
+            AI_PROVIDER="groq",
+            AI_API_KEY="",
+            AI_MODEL="openai/gpt-oss-20b",
+        ):
+            payload = ai_engine.ai_status_payload()
+            self.assertEqual(payload["effective_provider"], "heuristic")
+            self.assertIsInstance(ai_engine.get_provider(), ai_engine.HeuristicProvider)
+
+    def test_groq_request_sends_model_auth_and_user_agent(self):
+        import json as _json
+
+        from core import ai as ai_engine
+
+        captured = {}
+
+        def fake_urlopen(request, timeout=None):
+            captured["url"] = request.full_url
+            captured["headers"] = {k.lower(): v for k, v in request.header_items()}
+            captured["body"] = _json.loads(request.data.decode("utf-8"))
+            captured["timeout"] = timeout
+            body = _json.dumps(
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "content": _json.dumps(
+                                    {
+                                        "suggestions": [
+                                            {
+                                                "kind": "priority",
+                                                "suggested_value": "High",
+                                                "confidence": 0.82,
+                                                "rationale": "Safety hazard.",
+                                            }
+                                        ]
+                                    }
+                                )
+                            }
+                        }
+                    ]
+                }
+            )
+            return _FakeAIResponse(body)
+
+        with override_settings(
+            AI_ENABLED=True,
+            AI_PROVIDER="groq",
+            AI_API_KEY="gsk_test_key",
+            AI_API_BASE_URL="https://api.groq.com/openai/v1",
+            AI_MODEL="openai/gpt-oss-20b",
+            AI_SHADOW_MODE=False,
+        ), mock.patch("core.ai.urllib.request.urlopen", side_effect=fake_urlopen):
+            result = ai_engine.generate_suggestions(self.report)
+
+        self.assertEqual(
+            captured["url"], "https://api.groq.com/openai/v1/chat/completions"
+        )
+        self.assertEqual(captured["headers"]["authorization"], "Bearer gsk_test_key")
+        self.assertIn("user-agent", captured["headers"])
+        self.assertEqual(captured["body"]["model"], "openai/gpt-oss-20b")
+        self.assertEqual(captured["body"]["response_format"], {"type": "json_object"})
+        self.assertEqual(result.provider, "groq")
+        self.assertEqual(result.model_name, "openai/gpt-oss-20b")
+        self.assertEqual(len(result.suggestions), 1)
+        self.assertEqual(result.suggestions[0]["suggested_value"], "High")
+
+    def test_groq_http_error_falls_back_to_heuristic(self):
+        import urllib.error
+
+        from core import ai as ai_engine
+
+        with override_settings(
+            AI_ENABLED=True,
+            AI_PROVIDER="groq",
+            AI_API_KEY="gsk_test_key",
+            AI_API_BASE_URL="https://api.groq.com/openai/v1",
+            AI_MODEL="openai/gpt-oss-20b",
+        ), mock.patch(
+            "core.ai.urllib.request.urlopen",
+            side_effect=urllib.error.HTTPError(
+                "https://api.groq.com/openai/v1/chat/completions",
+                429,
+                "Too Many Requests",
+                hdrs=None,
+                fp=None,
+            ),
+        ):
+            result = ai_engine.generate_suggestions(self.report)
+
+        self.assertEqual(result.provider, "heuristic-fallback")
+        self.assertGreaterEqual(len(result.suggestions), 1)
+
+
+class CloudinaryStorageIntegrationTests(TestCase):
+    """Verify optional Cloudinary media storage and upload path handling."""
+
+    def test_public_id_and_https_url_generation(self):
+        from core.storage import CloudinaryMediaStorage
+
+        storage = CloudinaryMediaStorage(folder="civictrace", secure=True)
+        self.assertEqual(
+            storage._public_id_from_name("report_photos/2026/12/20/pothole.jpg"),
+            "civictrace/report_photos/2026/12/20/pothole",
+        )
+        # Idempotent when folder prefix is already present.
+        self.assertEqual(
+            storage._public_id_from_name("civictrace/report_photos/2026/12/20/pothole.jpg"),
+            "civictrace/report_photos/2026/12/20/pothole",
+        )
+        self.assertEqual(
+            storage.url("https://res.cloudinary.com/demo/image/upload/sample.jpg"),
+            "https://res.cloudinary.com/demo/image/upload/sample.jpg",
+        )
+        self.assertEqual(storage.url(""), "")
+
+        with mock.patch("cloudinary.utils.cloudinary_url") as mock_url:
+            mock_url.return_value = (
+                "https://res.cloudinary.com/demo/image/upload/civictrace/report_photos/a.jpg",
+                {},
+            )
+            generated = storage.url("civictrace/report_photos/a.jpg")
+            self.assertTrue(generated.startswith("https://"))
+            mock_url.assert_called_once_with(
+                "civictrace/report_photos/a",
+                resource_type="image",
+                secure=True,
+                format="jpg",
+            )
+
+    def test_save_and_delete_call_cloudinary_uploader(self):
+        from io import BytesIO
+
+        from core.storage import CloudinaryMediaStorage
+
+        storage = CloudinaryMediaStorage(folder="civictrace", secure=True)
+        with mock.patch("cloudinary.uploader.upload") as mock_upload:
+            mock_upload.return_value = {
+                "public_id": "civictrace/report_photos/2026/12/20/fix",
+                "format": "jpg",
+            }
+            stored = storage._save(
+                "report_photos/2026/12/20/fix.jpg", BytesIO(b"fake-image-bytes")
+            )
+        self.assertEqual(stored, "civictrace/report_photos/2026/12/20/fix.jpg")
+        mock_upload.assert_called_once()
+
+        with mock.patch("cloudinary.uploader.destroy") as mock_destroy:
+            storage.delete(stored)
+        mock_destroy.assert_called_once_with(
+            "civictrace/report_photos/2026/12/20/fix",
+            resource_type="image",
+            invalidate=True,
+        )
+
+    def test_report_photo_upload_uses_upload_to_path(self):
+        from io import BytesIO
+
+        from PIL import Image
+        from django.core.files.uploadedfile import SimpleUploadedFile
+
+        cat = Category.objects.create(
+            name="Roads Upload Test", slug="roads-upload-test", is_active=True
+        )
+        reporter = User.objects.create_user(
+            email="upload-path-user@example.com", password="SecurePass123!"
+        )
+        report = Report.objects.create(
+            reference="CT-2026-9901",
+            title="Road damage",
+            description="Deep pothole.",
+            category=cat,
+            state="Lagos State",
+            lga="Ikeja",
+            location="Main Road",
+            reporter=reporter,
+        )
+        buf = BytesIO()
+        Image.new("RGB", (10, 10), color="red").save(buf, format="JPEG")
+        uploaded = SimpleUploadedFile(
+            "photo.jpg", buf.getvalue(), content_type="image/jpeg"
+        )
+        serializer = ReportPhotoUploadSerializer(
+            data={"image": uploaded, "caption": "Test"},
+            context={"report": report},
+        )
+        self.assertTrue(serializer.is_valid(), serializer.errors)
+        captured = {}
+
+        def fake_save(name, content):
+            captured["name"] = name
+            return name
+
+        with mock.patch("django.core.files.storage.default_storage.save", side_effect=fake_save):
+            photo = serializer.save()
+
+        self.assertTrue(captured["name"].startswith("report_photos/"))
+        self.assertTrue(photo.image.name.startswith("report_photos/"))
+
+    def test_cloudinary_settings_activate_storage_backend(self):
+        import os
+        import subprocess
+        import sys
+
+        env = os.environ.copy()
+        env.update(
+            {
+                "DJANGO_ENV": "production",
+                "DEBUG": "False",
+                "SECRET_KEY": "test-production-secret-key-long-enough-1234567890",
+                "ALLOWED_HOSTS": "api.civictrace.example",
+                "CLOUDINARY_CLOUD_NAME": "demo-cloud",
+                "CLOUDINARY_API_KEY": "123456",
+                "CLOUDINARY_API_SECRET": "secret-value",
+                "CLOUDINARY_FOLDER": "civictrace-prod",
+                "AWS_STORAGE_BUCKET_NAME": "should-not-override-cloudinary",
+                "AI_PROVIDER": "groq",
+            }
+        )
+        script = (
+            "import os, django; "
+            "os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'config.settings'); "
+            "django.setup(); "
+            "from django.conf import settings; "
+            "print(settings.STORAGES['default']['BACKEND']); "
+            "print(settings.STORAGES['default']['OPTIONS']['folder']); "
+            "print(settings.AI_API_BASE_URL)"
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", script],
+            cwd=str(settings.BASE_DIR),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        lines = [line.strip() for line in result.stdout.strip().splitlines()]
+        self.assertEqual(
+            lines[-3:],
+            [
+                "core.storage.CloudinaryMediaStorage",
+                "civictrace-prod",
+                "https://api.groq.com/openai/v1",
+            ],
+        )

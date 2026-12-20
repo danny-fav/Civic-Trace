@@ -69,7 +69,24 @@ No secrets or personal data are committed to the repository. See
 > `SameSite=None`, which in turn requires HTTPS. Same-origin deployments behind
 > nginx should keep `Lax`.
 
-### Media storage (S3-compatible)
+### Media storage (Cloudinary or S3-compatible)
+
+**Option A — Cloudinary** (preferred when configured; recommended for Render):
+
+| Variable | Notes |
+|----------|-------|
+| `CLOUDINARY_CLOUD_NAME` | Your Cloudinary cloud name |
+| `CLOUDINARY_API_KEY` | Backend-only API key |
+| `CLOUDINARY_API_SECRET` | Backend-only API secret |
+| `CLOUDINARY_URL` | Alternative single-URL form (`cloudinary://<key>:<secret>@<cloud>`) |
+| `CLOUDINARY_FOLDER` | Optional folder prefix (default `civictrace`) |
+
+When Cloudinary credentials are set, `STORAGES["default"]` switches to
+`core.storage.CloudinaryMediaStorage`, which stores uploads under
+`<CLOUDINARY_FOLDER>/report_photos/...` and
+`<CLOUDINARY_FOLDER>/resolution_photos/...` and returns permanent HTTPS URLs.
+
+**Option B — S3-compatible:**
 
 | Variable | Notes |
 |----------|-------|
@@ -122,6 +139,48 @@ existence), and never break the API response.
 Production hardening system checks (`python manage.py check --deploy`) emit
 advisory warnings for console email, unserved local media, weak `SECRET_KEY`,
 disabled SSL redirect (info), and missing shared cache (info).
+
+### Deterministic triage & AI triage copilot (Phases 9-10)
+
+Deterministic triage needs no environment variables. Reports are scored and
+clustered automatically on create, edit, support toggle, assignment, and
+status change; failures are logged and never block the request. Backfill or
+refresh on a schedule with:
+
+```bash
+python manage.py refresh_triage --limit 200
+```
+
+The optional AI triage copilot is advisory only and disabled by default:
+
+| Variable | Notes |
+|----------|-------|
+| `AI_ENABLED` | Default `False`. When false the UI shows AI as disabled while deterministic triage remains available |
+| `AI_PROVIDER` | `disabled`, `heuristic` (offline deterministic rules), `groq` (Groq OpenAI-compatible endpoint), or `openai` (OpenAI-compatible chat completions) |
+| `AI_API_BASE_URL` | OpenAI-compatible base URL; defaults to `https://api.groq.com/openai/v1` when `AI_PROVIDER=groq`, otherwise `https://api.openai.com/v1` |
+| `AI_API_KEY` | Provider API key (backend-only secret; never place in Vercel frontend env vars) |
+| `AI_MODEL` | Model name (e.g. Groq free-tier `openai/gpt-oss-20b` or `openai/gpt-oss-120b`; default `gpt-4o-mini`) |
+| `AI_TIMEOUT_SECONDS` | Provider request timeout (1-120, default `15`) |
+| `AI_MAX_OUTPUT_TOKENS` | Output token cap (64-2000, default `600`) |
+| `AI_SHADOW_MODE` | Default `True`. Records suggestions for evaluation without allowing acceptance; set `False` for human accept/reject (assist) mode |
+
+- **Privacy & safety**: `backend/core/ai.py` sends only title, description
+  capped at 4000 characters, category, state/LGA, coordinates rounded to 3
+  decimals, age, support/cluster counts, and status. Reporter identity, email,
+  report reference, and exact coordinates are never sent; report text is
+  treated as untrusted data and responses are strictly JSON-validated.
+  Provider errors/timeouts fall back to the deterministic `heuristic` provider
+  with structured logging.
+- **Rollout**: start with `AI_ENABLED=True`, the `heuristic` provider or a
+  configured OpenAI-compatible provider, and `AI_SHADOW_MODE=True`. Inspect
+  stored suggestions, then set `AI_SHADOW_MODE=False` for human review in
+  assist mode. Accepting a category updates the report category; accepting a
+  priority updates priority and records a `ReportTriageDecision`; all review
+  decisions record reviewer/timestamp/note. Generation is throttled to
+  20 requests/hour per user; the UI never applies suggestions automatically.
+- **Backfill/cron**: `python manage.py generate_ai_suggestions --limit 100 --dry-run`
+  previews, then run without `--dry-run`; supports `--report <id>` and
+  `--force`. Shadow-mode suggestions are read-only in the API and UI.
 
 ---
 
@@ -301,9 +360,11 @@ across Gunicorn workers. Exceeded limits return HTTP `429 Too Many Requests`
 | `POST reports/<id>/comments/` | per user | 5/min |
 | `POST reports/<id>/support/` | per user | 20/min |
 | `POST reports/<id>/flag/` | per user | 5/min |
+| `POST admin/reports/<id>/ai-suggestions/`, `POST authority/reports/<id>/ai-suggestions/` | per user | 20/hour |
 
 Read-only endpoints (report list/map/locations, comments GET, photo list GET,
-health checks) are never throttled. Additional abuse controls already in the
+triage overview/detail GET, AI status/suggestions GET, health checks) are
+never throttled. Additional abuse controls already in the
 app: 5 MB image size cap, JPEG/PNG/WebP validation, max 4 photos per report,
 resident-only report creation, role/organization scoping, moderation flags
 with admin review, report hide/restore with audit history, and

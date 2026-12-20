@@ -3,6 +3,8 @@ import { Link } from 'react-router-dom';
 import {
   Building2,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Eye,
   EyeOff,
   Flag,
@@ -10,9 +12,11 @@ import {
   Search,
   ShieldCheck,
   ShieldX,
+  Sparkles,
   XCircle,
 } from 'lucide-react';
 import { DashboardLayout } from '../../components/DashboardLayout.jsx';
+import { AiSuggestionsPanel } from '../../components/AiSuggestionsPanel.jsx';
 import { StatusBadge } from '../../components/StatusBadge.jsx';
 import { EmptyState, ErrorBanner } from '../../components/StateFeedback.jsx';
 import { useAppState } from '../../context/AppStateContext.jsx';
@@ -358,6 +362,28 @@ export function AdminReportsPage() {
   const [pendingOrgId, setPendingOrgId] = useState('');
   const [assignmentError, setAssignmentError] = useState(null);
   const [assignmentSaving, setAssignmentSaving] = useState(false);
+  const [aiPanelReportId, setAiPanelReportId] = useState(null);
+
+  const handleAiReportUpdated = useCallback((reportId, updated) => {
+    if (!updated || reportId == null) return;
+    setReportsPage((prev) => ({
+      ...prev,
+      results: prev.results.map((item) =>
+        item.id === reportId
+          ? {
+              ...item,
+              ...(updated.priority ? { priority: updated.priority } : {}),
+              ...(updated.category_name
+                ? { category: updated.category_name }
+                : {}),
+              ...(updated.category_slug
+                ? { categorySlug: updated.category_slug }
+                : {}),
+            }
+          : item
+      ),
+    }));
+  }, []);
 
   const fetchReports = useCallback(async () => {
     if (!accessToken) {
@@ -809,8 +835,9 @@ export function AdminReportsPage() {
                 return (
                   <article
                     key={report.id}
-                    className="p-4 flex flex-col xl:flex-row xl:items-center justify-between gap-4"
+                    className="p-4 space-y-4"
                   >
+                    <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-4">
                     <div className="space-y-1.5 min-w-0">
                       <div className="flex flex-wrap items-center gap-2 text-xs">
                         <span className="font-mono font-semibold text-[#102A43] dark:text-[#F2F6F8]">
@@ -977,6 +1004,46 @@ export function AdminReportsPage() {
                         </p>
                       )}
                     </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setAiPanelReportId((prev) =>
+                            prev === report.id ? null : report.id
+                          )
+                        }
+                        aria-expanded={aiPanelReportId === report.id}
+                        aria-controls={`admin-ai-panel-${report.id}`}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded border border-[#CBD5E1] dark:border-[#30414D] text-xs font-semibold text-[#168C83] dark:text-[#35B8A9] hover:bg-[#F5F7F8] dark:hover:bg-[#101820]"
+                      >
+                        <Sparkles className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>
+                          {aiPanelReportId === report.id
+                            ? 'Hide AI triage'
+                            : 'AI triage copilot'}
+                        </span>
+                        {aiPanelReportId === report.id ? (
+                          <ChevronUp className="w-3.5 h-3.5" aria-hidden="true" />
+                        ) : (
+                          <ChevronDown className="w-3.5 h-3.5" aria-hidden="true" />
+                        )}
+                      </button>
+                    </div>
+
+                    {aiPanelReportId === report.id && (
+                      <div id={`admin-ai-panel-${report.id}`}>
+                        <AiSuggestionsPanel
+                          scope="admin"
+                          reportId={report.id}
+                          accessToken={accessToken}
+                          onReportUpdated={(updated) =>
+                            handleAiReportUpdated(report.id, updated)
+                          }
+                        />
+                      </div>
+                    )}
                   </article>
                 );
               })}

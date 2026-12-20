@@ -152,6 +152,8 @@ All pages fetch live data from the Django REST Framework backend through `src/se
 - **`notificationsApi`** — list, unread count, mark one read, mark all read
 - **`categoriesApi`** - list categories (admin includes inactive), create and edit/activate/deactivate (admin)
 - **`analyticsApi`** - admin overview + CSV export (`admin/analytics/`, `admin/analytics/export/`) and organization-scoped authority overview + CSV export (`authority/analytics/`, `authority/analytics/export/`); downloads use authenticated fetch, parse `Content-Disposition`, and trigger a blob download.
+- **`triageApi`** - admin/authority triage overview, per-report triage detail, refresh, and apply/override priority suggestion (`admin/triage/`, `authority/triage/`, `.../reports/<id>/triage/`, `.../triage/refresh/`, `.../triage/apply/`).
+- **`aiApi`** - AI status (`admin/ai/status/`, `authority/ai/status/`), per-report suggestion listing/generation (`.../reports/<id>/ai-suggestions/`), and human accept/reject decisions (`.../ai-suggestions/<suggestion_id>/decision/`).
 
 Phase 7 product polish behavior:
 
@@ -165,7 +167,14 @@ Foundation hardening (Phase 8):
 
 - **Error tracking**: production builds call `initErrorTracking` before React mounts. When `VITE_SENTRY_DSN` is a valid `https` Sentry SaaS DSN, the Sentry Loader Script is loaded with `sendDefaultPii: false` and a clamped trace sample rate; invalid/unset DSNs (and self-hosted Sentry) load nothing, so the app has no runtime dependency on Sentry.
 - **Docker-ready build**: `Dockerfile` builds the Vite bundle and serves it with nginx (`nginx.conf`) including SPA fallback, compressed assets, security headers (`X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, `Permissions-Policy`), `/healthz`, no-cache for `/sw.js`/manifest/HTML, and reverse-proxy routes for `/api/` and `/media/` to the backend service. The root `docker-compose.yml` wires PostgreSQL + Redis + backend + frontend (see [`../docs/DEPLOYMENT.md`](../docs/DEPLOYMENT.md)).
-- **Tests**: utility/service suite covers 283 frontend unit tests (including Sentry loader URL/init behavior); CI adds production deployment checks and Compose config validation.
+- **Tests**: utility/service suite covers 297 frontend unit tests (including Sentry loader URL/init behavior, triage/AI/category helpers, and service methods); CI adds production deployment checks and Compose config validation.
+
+Triage & AI copilot (Phases 9-10):
+
+- **Explainable triage**: `TriagePanel` on the admin and authority overviews shows impact band counts, top-scored reports with a "Why this priority?" factor breakdown, nearby same-category clusters, and one-click application of the suggested priority (audited server-side). `ReportTriageSummary` on the authority report detail page shows the score, current vs suggested priority, factors, cluster context, refresh, and apply actions.
+- **AI suggestions**: `AiSuggestionsPanel` appears on the authority report detail page and as an expandable panel per report in admin moderation. It shows provider/mode status, a "Generate suggestions" action, suggestion cards (confidence, rationale, structured preview), and accept/reject controls with optional notes. Controls are hidden in shadow mode; disabled AI shows explanatory copy while deterministic triage stays available.
+- **Category management**: admins can add categories from `/admin/categories` (plus a shortcut from the admin overview) with client-side validation, slug generation, SLA/lead-agency fields, success feedback, and edit/activate/deactivate controls. Slugs are derived from category names and remain immutable after creation.
+- **Helpers**: pure utilities in `src/utils/triage.js` and `src/utils/categories.js` (normalization, formatting, AI labels/errors, validation/slug helpers) are covered by Node tests alongside `triageApi`/`aiApi` service tests.
 
 Map & location behavior:
 

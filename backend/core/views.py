@@ -29,6 +29,13 @@ from rest_framework.throttling import AnonRateThrottle, UserRateThrottle
 from rest_framework_simplejwt.tokens import RefreshToken
 
 from core.models import (
+    AI_SUGGESTION_CATEGORY,
+    AI_SUGGESTION_PRIORITY,
+    AI_SUGGESTION_STATUS_ACCEPTED,
+    AI_SUGGESTION_STATUS_PENDING,
+    AI_SUGGESTION_STATUS_REJECTED,
+    AI_SUGGESTION_STATUS_SUPERSEDED,
+    AI_MODE_SHADOW,
     Category,
     MODERATION_ACTION_FLAG_DISMISSED,
     MODERATION_ACTION_FLAG_RESOLVED,
@@ -38,7 +45,9 @@ from core.models import (
     Organization,
     OrganizationClaimRequest,
     PasswordResetToken,
+    REPORT_PRIORITY_CHOICES,
     Report,
+    ReportAISuggestion,
     ReportComment,
     ReportCounter,
     ReportFlag,
@@ -50,6 +59,10 @@ from core.models import (
     REPORT_FLAG_STATUS_RESOLVED,
     ReportStatusHistory,
     ReportSupport,
+    ReportTriage,
+    ReportTriageDecision,
+    TRIAGE_DECISION_ACCEPTED,
+    TRIAGE_DECISION_OVERRIDDEN,
     User,
     UserOrganizationHistory,
     assign_user_organization,
@@ -58,9 +71,22 @@ from core.models import (
     deactivate_user,
     reactivate_user,
 )
+from core.ai import (
+    AIProviderError,
+    AIUnavailableError,
+    ai_status_payload,
+    generate_ai_suggestions_for_report,
+)
 from core.analytics import build_analytics, build_reports_csv
+from core.triage import (
+    build_triage_overview,
+    record_triage_decision,
+    refresh_report_triage,
+    serialize_triage,
+)
 from core.permissions import IsAuthority, IsPlatformAdmin, IsReportReporter, IsResident
 from core.serializers import (
+    AIReviewDecisionSerializer,
     AdminOrganizationSerializer,
     AdminUserDetailSerializer,
     AdminUserListSerializer,
@@ -103,6 +129,7 @@ from core.serializers import (
     ReportStatusHistorySerializer,
     ReportVisibilitySerializer,
     StatusUpdateConflictError,
+    TriageApplySerializer,
     UserOrganizationHistorySerializer,
     UserProfileUpdateSerializer,
     UserRoleHistorySerializer,
@@ -206,6 +233,35 @@ class ReportCreateRateThrottle(UserRateThrottle):
         if request.method != "POST":
             return True
         return super().allow_request(request, view)
+
+
+class AISuggestionRateThrottle(UserRateThrottle):
+    """Throttle for AI suggestion generation: 20 per hour per user.
+
+    Only POST (generation) is throttled; listing status/suggestions and
+    human accept/reject decisions are not throttled.
+    """
+
+    rate = "20/hour"
+
+    def allow_request(self, request, view):
+        if request.method != "POST":
+            return True
+        return super().allow_request(request, view)
+
+
+def _refresh_triage_safe(report):
+    """Refresh deterministic triage without breaking the primary request."""
+    try:
+        refresh_report_triage(report)
+    except Exception:
+        logger.exception(
+            "triage_refresh_failed",
+            extra={
+                "event": "triage_refresh_failed",
+                "report_id": getattr(report, "id", None),
+            },
+        )
 
 
 def _is_reference_uniqueness_violation(exc):
@@ -1074,6 +1130,8 @@ def _report_create(request):
             status=status.HTTP_409_CONFLICT,
         )
 
+    _refresh_triage_safe(report)
+
     return Response(
         ReportDetailSerializer(report).data,
         status=status.HTTP_201_CREATED,
@@ -1153,6 +1211,7 @@ def report_detail_edit(request, report_id):
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
     serializer.save()
+    _refresh_triage_safe(report)
     return Response(ReportDetailSerializer(report).data, status=status.HTTP_200_OK)
 
 
@@ -1450,6 +1509,7 @@ def authority_report_status_update(request, report_id):
             {"detail": str(exc)},
             status=status.HTTP_409_CONFLICT,
         )
+    _refresh_triage_safe(report)
     return Response(
         ReportDetailSerializer(report, context={"request": request}).data,
         status=status.HTTP_200_OK,
@@ -1567,6 +1627,7 @@ def admin_report_status_update(request, report_id):
             {"detail": str(exc)},
             status=status.HTTP_409_CONFLICT,
         )
+    _refresh_triage_safe(report)
     return Response(
         ReportDetailSerializer(report, context={"request": request}).data,
         status=status.HTTP_200_OK,
@@ -1598,6 +1659,7 @@ def admin_report_assignment(request, report_id):
 
     previous_org_id = report.assigned_agency_id
     serializer.save()
+    _refresh_triage_safe(report)
     new_org = report.assigned_agency
     if new_org is not None and new_org.id != previous_org_id:
         recipients = User.objects.filter(
@@ -1705,6 +1767,8 @@ def report_support_toggle(request, report_id):
                 supported = True
 
         supporters_count = ReportSupport.objects.filter(report=report).count()
+
+    _refresh_triage_safe(report)
 
     return Response(
         {"supported": supported, "supporters_count": supporters_count},
@@ -1864,6 +1928,9 @@ def _set_report_visibility(report, actor, hide, note=""):
             f'Your report "{report.title}" was restored and is visible again.'
         )
     report.save(update_fields=["is_hidden", "hidden_at", "hidden_by"])
+
+    # Hidden reports leave triage/clusters; restored reports rejoin them.
+    _refresh_triage_safe(report)
 
     ReportModerationEvent.objects.create(
         report=report,
@@ -3112,3 +3179,506 @@ def authority_analytics_export(request):
     code = "".join(ch for ch in (user_org.code or "org") if ch.isalnum()) or "org"
     stamp = timezone.now().strftime("%Y%m%d-%H%M")
     return _csv_download(csv_text, f"civictrace-{code}-reports-{stamp}.csv")
+
+
+# ---------------------------------------------------------------------------
+# Phase 9: Deterministic triage, clustering and impact scoring endpoints
+# ---------------------------------------------------------------------------
+
+
+def _triage_limit(request):
+    try:
+        limit = int(request.query_params.get("limit", 10))
+    except (TypeError, ValueError):
+        limit = 10
+    return max(1, min(limit, 50))
+
+
+def _authority_org_or_none(request):
+    return request.user.organization
+
+
+def _triage_scope_queryset(scope, user):
+    if scope == "admin":
+        return Report.objects.filter(is_hidden=False)
+    org = user.organization
+    if org is None:
+        return Report.objects.none()
+    return Report.objects.filter(assigned_agency=org, is_hidden=False)
+
+
+def _load_triage_target(request, report_id, scope):
+    """Resolve a report for triage access, enforcing role/scope rules.
+
+    Returns ``(report, error_response)``.
+    """
+    try:
+        report = Report.objects.select_related(
+            "category", "assigned_agency"
+        ).get(id=report_id)
+    except Report.DoesNotExist:
+        return None, Response(
+            {"detail": "Report not found."},
+            status=status.HTTP_404_NOT_FOUND,
+        )
+    if scope == "authority":
+        org = _authority_org_or_none(request)
+        if org is None:
+            return None, Response(
+                {"detail": "Authority user is not assigned to an organization."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        if report.is_hidden:
+            return None, Response(
+                {"detail": "Report not found."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+        if report.assigned_agency_id != org.id:
+            return None, Response(
+                {"detail": "Report is not assigned to your organization."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+    return report, None
+
+
+def _triage_response(request, report, scope):
+    triage = (
+        ReportTriage.objects.select_related("report", "cluster")
+        .filter(report=report)
+        .first()
+    )
+    if triage is None:
+        triage = refresh_report_triage(report)
+    scope_qs = _triage_scope_queryset(scope, request.user)
+    return Response(
+        serialize_triage(triage, scope_queryset=scope_qs),
+        status=status.HTTP_200_OK,
+    )
+
+
+@api_view(["GET"])
+@permission_classes([IsPlatformAdmin])
+def admin_triage_overview(request):
+    """Platform-wide triage overview: band counts, top reports, clusters."""
+    queryset = Report.objects.filter(is_hidden=False)
+    payload = build_triage_overview(
+        queryset, scope="platform", limit=_triage_limit(request)
+    )
+    return Response(payload, status=status.HTTP_200_OK)
+
+
+@api_view(["GET"])
+@permission_classes([IsAuthority])
+def authority_triage_overview(request):
+    """Organization-scoped triage overview (non-hidden assigned reports)."""
+    org = _authority_org_or_none(request)
+    if org is None:
+        return Response(
+            {"detail": "Authority user is not assigned to an organization."},
+            status=status.HTTP_403_FORBIDDEN,
+        )
+    queryset = Report.objects.filter(assigned_agency=org, is_hidden=False)
+    payload = build_triage_overview(
+        queryset, scope="organization", limit=_triage_limit(request)
+    )
+    payload["organization"] = {
+        "id": org.id,
+        "name": org.name,
+        "code": org.code,
+    }
+    return Response(payload, status=status.HTTP_200_OK)
+
+
+@api_view(["GET"])
+@permission_classes([IsPlatformAdmin])
+def admin_report_triage(request, report_id):
+    report, error = _load_triage_target(request, report_id, "admin")
+    if error is not None:
+        return error
+    return _triage_response(request, report, "admin")
+
+
+@api_view(["GET"])
+@permission_classes([IsAuthority])
+def authority_report_triage(request, report_id):
+    report, error = _load_triage_target(request, report_id, "authority")
+    if error is not None:
+        return error
+    return _triage_response(request, report, "authority")
+
+
+@api_view(["POST"])
+@permission_classes([IsPlatformAdmin])
+def admin_report_triage_refresh(request, report_id):
+    report, error = _load_triage_target(request, report_id, "admin")
+    if error is not None:
+        return error
+    refresh_report_triage(report)
+    return _triage_response(request, report, "admin")
+
+
+@api_view(["POST"])
+@permission_classes([IsAuthority])
+def authority_report_triage_refresh(request, report_id):
+    report, error = _load_triage_target(request, report_id, "authority")
+    if error is not None:
+        return error
+    refresh_report_triage(report)
+    return _triage_response(request, report, "authority")
+
+
+def _apply_triage_decision(request, report, scope):
+    triage = (
+        ReportTriage.objects.select_related("report", "cluster")
+        .filter(report=report)
+        .first()
+    )
+    if triage is None:
+        triage = refresh_report_triage(report)
+    serializer = TriageApplySerializer(data=request.data)
+    if not serializer.is_valid():
+        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+    attrs = serializer.validated_data
+    decision = attrs["decision"]
+    note = (attrs.get("note") or "").strip()
+    if decision == "accept":
+        new_priority = triage.suggested_priority
+        decision_constant = TRIAGE_DECISION_ACCEPTED
+    else:
+        new_priority = attrs["priority"]
+        decision_constant = TRIAGE_DECISION_OVERRIDDEN
+    record = record_triage_decision(
+        report=report,
+        actor=request.user,
+        decision=decision_constant,
+        new_priority=new_priority,
+        note=note,
+        triage=triage,
+    )
+    scope_qs = _triage_scope_queryset(scope, request.user)
+    return Response(
+        {
+            "triage": serialize_triage(triage, scope_queryset=scope_qs),
+            "decision": {
+                "id": record.id,
+                "decision": record.decision,
+                "previous_priority": record.previous_priority,
+                "suggested_priority": record.suggested_priority,
+                "new_priority": record.new_priority,
+                "score": record.score,
+                "note": record.note,
+                "created_at": record.created_at.isoformat(),
+            },
+        },
+        status=status.HTTP_200_OK,
+    )
+
+
+@api_view(["POST"])
+@permission_classes([IsPlatformAdmin])
+def admin_report_triage_apply(request, report_id):
+    report, error = _load_triage_target(request, report_id, "admin")
+    if error is not None:
+        return error
+    return _apply_triage_decision(request, report, "admin")
+
+
+@api_view(["POST"])
+@permission_classes([IsAuthority])
+def authority_report_triage_apply(request, report_id):
+    report, error = _load_triage_target(request, report_id, "authority")
+    if error is not None:
+        return error
+    return _apply_triage_decision(request, report, "authority")
+
+
+# ---------------------------------------------------------------------------
+# Phase 10: AI triage copilot endpoints
+# ---------------------------------------------------------------------------
+
+
+def _ai_status_response(request, scope):
+    if scope == "authority" and request.user.organization is None:
+        return Response(
+            {"detail": "Authority user is not assigned to an organization."},
+            status=status.HTTP_403_FORBIDDEN,
+        )
+    payload = ai_status_payload()
+    payload["scope"] = scope
+    return Response(payload, status=status.HTTP_200_OK)
+
+
+def _load_ai_target(request, report_id, scope):
+    try:
+        report = Report.objects.select_related(
+            "category", "assigned_agency"
+        ).get(id=report_id)
+    except Report.DoesNotExist:
+        return None, Response(
+            {"detail": "Report not found."},
+            status=status.HTTP_404_NOT_FOUND,
+        )
+    if scope == "authority":
+        org = request.user.organization
+        if org is None:
+            return None, Response(
+                {"detail": "Authority user is not assigned to an organization."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        if report.is_hidden:
+            return None, Response(
+                {"detail": "Report not found."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+        if report.assigned_agency_id != org.id:
+            return None, Response(
+                {"detail": "Report is not assigned to your organization."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+    return report, None
+
+
+def _reviewer_label(user):
+    if user is None:
+        return ""
+    if user.role == "admin":
+        return "Platform administrator"
+    if user.role == "authority":
+        return "Authority staff"
+    return "Reviewer"
+
+
+def _serialize_ai_suggestion(suggestion):
+    return {
+        "id": suggestion.id,
+        "report_id": suggestion.report_id,
+        "kind": suggestion.kind,
+        "suggested_value": suggestion.suggested_value,
+        "suggested_label": suggestion.suggested_label,
+        "confidence": suggestion.confidence,
+        "rationale": suggestion.rationale,
+        "data": suggestion.data or {},
+        "provider": suggestion.provider,
+        "model_name": suggestion.model_name,
+        "mode": suggestion.mode,
+        "status": suggestion.status,
+        "reviewed_by_label": _reviewer_label(suggestion.reviewed_by),
+        "reviewed_at": (
+            suggestion.reviewed_at.isoformat() if suggestion.reviewed_at else None
+        ),
+        "review_note": suggestion.review_note,
+        "created_at": suggestion.created_at.isoformat(),
+        "can_decide": bool(
+            suggestion.status == AI_SUGGESTION_STATUS_PENDING
+            and suggestion.mode != AI_MODE_SHADOW
+        ),
+    }
+
+
+def _ai_suggestions_payload(report):
+    suggestions = list(
+        ReportAISuggestion.objects.filter(report=report)
+        .exclude(status=AI_SUGGESTION_STATUS_SUPERSEDED)
+        .select_related("reviewed_by")
+        .order_by("-created_at", "-id")[:20]
+    )
+    return {
+        "report_id": report.id,
+        "ai": ai_status_payload(),
+        "suggestions": [
+            _serialize_ai_suggestion(suggestion) for suggestion in suggestions
+        ],
+    }
+
+
+def _ai_suggestions_response(request, report_id, scope):
+    report, error = _load_ai_target(request, report_id, scope)
+    if error is not None:
+        return error
+    if request.method == "GET":
+        return Response(_ai_suggestions_payload(report), status=status.HTTP_200_OK)
+
+    try:
+        generate_ai_suggestions_for_report(report)
+    except AIUnavailableError as exc:
+        payload = {"detail": str(exc), "ai": ai_status_payload()}
+        return Response(payload, status=status.HTTP_503_SERVICE_UNAVAILABLE)
+    except AIProviderError as exc:
+        return Response(
+            {"detail": str(exc), "ai": ai_status_payload()},
+            status=status.HTTP_502_BAD_GATEWAY,
+        )
+    payload = _ai_suggestions_payload(report)
+    payload["generated"] = True
+    return Response(payload, status=status.HTTP_201_CREATED)
+
+
+@api_view(["GET"])
+@permission_classes([IsPlatformAdmin])
+def admin_ai_status(request):
+    return _ai_status_response(request, "admin")
+
+
+@api_view(["GET"])
+@permission_classes([IsAuthority])
+def authority_ai_status(request):
+    return _ai_status_response(request, "authority")
+
+
+@api_view(["GET", "POST"])
+@permission_classes([IsPlatformAdmin])
+@throttle_classes([AISuggestionRateThrottle])
+def admin_report_ai_suggestions(request, report_id):
+    return _ai_suggestions_response(request, report_id, "admin")
+
+
+@api_view(["GET", "POST"])
+@permission_classes([IsAuthority])
+@throttle_classes([AISuggestionRateThrottle])
+def authority_report_ai_suggestions(request, report_id):
+    return _ai_suggestions_response(request, report_id, "authority")
+
+
+def _ai_suggestion_decision(request, report, scope, suggestion_id):
+    suggestion = (
+        ReportAISuggestion.objects.filter(pk=suggestion_id, report=report)
+        .select_related("reviewed_by")
+        .first()
+    )
+    if suggestion is None:
+        return Response(
+            {"detail": "AI suggestion not found."},
+            status=status.HTTP_404_NOT_FOUND,
+        )
+    serializer = AIReviewDecisionSerializer(data=request.data)
+    if not serializer.is_valid():
+        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+    if suggestion.status != AI_SUGGESTION_STATUS_PENDING:
+        return Response(
+            {"detail": "This suggestion has already been reviewed."},
+            status=status.HTTP_409_CONFLICT,
+        )
+    if suggestion.mode == AI_MODE_SHADOW:
+        return Response(
+            {
+                "detail": (
+                    "Shadow-mode suggestions are recorded for evaluation only "
+                    "and cannot be accepted or rejected."
+                )
+            },
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    decision = serializer.validated_data["decision"]
+    note = (serializer.validated_data.get("note") or "").strip()[:255]
+    applied = "none"
+    triage_payload = None
+    payload = _ai_suggestions_payload(report)
+
+    if decision == "reject":
+        suggestion.status = AI_SUGGESTION_STATUS_REJECTED
+        suggestion.reviewed_by = request.user
+        suggestion.reviewed_at = timezone.now()
+        suggestion.review_note = note
+        suggestion.save(
+            update_fields=["status", "reviewed_by", "reviewed_at", "review_note"]
+        )
+    else:
+        if suggestion.kind == AI_SUGGESTION_CATEGORY:
+            category = Category.objects.filter(
+                slug=suggestion.suggested_value, is_active=True
+            ).first()
+            if category is None:
+                return Response(
+                    {"detail": "Suggested category is no longer active."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            report.category = category
+            report.save(update_fields=["category", "updated_at"])
+            triage = refresh_report_triage(report)
+            applied = "category"
+            scope_qs = _triage_scope_queryset(scope, request.user)
+            triage_payload = serialize_triage(
+                triage, scope_queryset=scope_qs
+            )
+        elif suggestion.kind == AI_SUGGESTION_PRIORITY:
+            if suggestion.suggested_value not in {
+                choice[0] for choice in REPORT_PRIORITY_CHOICES
+            }:
+                return Response(
+                    {"detail": "Suggested priority is not valid."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            triage = (
+                ReportTriage.objects.filter(report=report).first()
+                or refresh_report_triage(report)
+            )
+            decision_constant = (
+                TRIAGE_DECISION_ACCEPTED
+                if suggestion.suggested_value == triage.suggested_priority
+                else TRIAGE_DECISION_OVERRIDDEN
+            )
+            record_triage_decision(
+                report=report,
+                actor=request.user,
+                decision=decision_constant,
+                new_priority=suggestion.suggested_value,
+                note=note or "Accepted AI priority suggestion.",
+                triage=triage,
+            )
+            applied = "priority"
+            scope_qs = _triage_scope_queryset(scope, request.user)
+            triage_payload = serialize_triage(
+                triage, scope_queryset=scope_qs
+            )
+        elif suggestion.kind == "summary":
+            applied = "summary"
+        elif suggestion.kind == "duplicate":
+            applied = "duplicate"
+        suggestion.status = AI_SUGGESTION_STATUS_ACCEPTED
+        suggestion.reviewed_by = request.user
+        suggestion.reviewed_at = timezone.now()
+        suggestion.review_note = note
+        suggestion.save(
+            update_fields=["status", "reviewed_by", "reviewed_at", "review_note"]
+        )
+
+    fresh = (
+        ReportAISuggestion.objects.select_related("reviewed_by")
+        .get(pk=suggestion.pk)
+    )
+    return Response(
+        {
+            "suggestion": _serialize_ai_suggestion(fresh),
+            "decision": decision,
+            "applied": applied,
+            "triage": triage_payload,
+            "report": {
+                "id": report.id,
+                "status": report.status,
+                "priority": report.priority,
+                "category_slug": report.category.slug,
+                "category_name": report.category.name,
+            },
+            "ai": payload["ai"],
+        },
+        status=status.HTTP_200_OK,
+    )
+
+
+@api_view(["POST"])
+@permission_classes([IsPlatformAdmin])
+def admin_report_ai_suggestion_decision(request, report_id, suggestion_id):
+    report, error = _load_ai_target(request, report_id, "admin")
+    if error is not None:
+        return error
+    return _ai_suggestion_decision(request, report, "admin", suggestion_id)
+
+
+@api_view(["POST"])
+@permission_classes([IsAuthority])
+def authority_report_ai_suggestion_decision(request, report_id, suggestion_id):
+    report, error = _load_ai_target(request, report_id, "authority")
+    if error is not None:
+        return error
+    return _ai_suggestion_decision(request, report, "authority", suggestion_id)

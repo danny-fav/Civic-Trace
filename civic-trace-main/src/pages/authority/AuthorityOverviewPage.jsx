@@ -10,6 +10,7 @@ import {
 } from 'lucide-react';
 import { DashboardLayout } from '../../components/DashboardLayout.jsx';
 import { AnalyticsPanel } from '../../components/AnalyticsPanel.jsx';
+import { TriagePanel } from '../../components/TriagePanel.jsx';
 import { StatusBadge } from '../../components/StatusBadge.jsx';
 import { EmptyState, ErrorBanner, LoadingSkeleton } from '../../components/StateFeedback.jsx';
 import { useAppState } from '../../context/AppStateContext.jsx';
@@ -299,6 +300,8 @@ export function AuthorityOverviewPage() {
           </div>
         </section>
       </div>
+
+      <TriagePanel scope="authority" accessToken={accessToken} />
 
       <AnalyticsPanel scope="authority" accessToken={accessToken} />
     </DashboardLayout>
