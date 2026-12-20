@@ -185,6 +185,14 @@ function AppRoutes() {
                     allowedRoles={[USER_ROLES.RESIDENT, USER_ROLES.AUTHORITY]}
                   >
                     <OrganizationOnboardingPage />
+                path="/profile"
+                element={
+                  <ProtectedRoute
+                    allowedRoles={[USER_ROLES.RESIDENT, USER_ROLES.AUTHORITY, USER_ROLES.ADMIN]}
+                  >
+                    <PublicLayout>
+                      <AccountProfilePage />
+                    </PublicLayout>
                   </ProtectedRoute>
                 }
               />
