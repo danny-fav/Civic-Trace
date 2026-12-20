@@ -11,6 +11,11 @@ import { DashboardLayout } from '../../components/DashboardLayout.jsx';
 import { EmptyState, ErrorBanner } from '../../components/StateFeedback.jsx';
 import { useAppState } from '../../context/AppStateContext.jsx';
 import { adminUsersApi, onboardingApi } from '../../services/civicService.js';
+import {
+  userDisplayName,
+  userJurisdictionLabel,
+  userSecondaryInfo,
+} from '../../utils/adminUsers.js';
 import { USER_ROLES } from '../../utils/civicConstants.js';
 
 export function AdminUsersPage() {
@@ -228,7 +233,11 @@ export function AdminUsersPage() {
   const handleProfileEdit = useCallback((user) => {
     setUserActionError(null);
     setProfileEditUserId(user.id);
-    setProfileEditData({ name: user.name, state: user.state, lga: user.lga });
+    setProfileEditData({
+      name: user.name ?? '',
+      state: user.state ?? '',
+      lga: user.lga ?? '',
+    });
   }, []);
 
   const handleProfileSave = useCallback(async (user) => {
@@ -506,7 +515,7 @@ export function AdminUsersPage() {
                                 handleProfileChange('name', e.target.value)
                               }
                               placeholder="Name"
-                              aria-label={`Edit ${user.name}'s name`}
+                              aria-label={`Edit ${userDisplayName(user)}'s name`}
                               className="px-2 py-1 rounded text-xs border border-[#CBD5E1] dark:border-[#30414D] bg-[#F5F7F8] dark:bg-[#101820] text-[#102A43] dark:text-[#F2F6F8] w-full"
                             />
                             <input
@@ -516,7 +525,7 @@ export function AdminUsersPage() {
                                 handleProfileChange('state', e.target.value)
                               }
                               placeholder="State"
-                              aria-label={`Edit ${user.name}'s state`}
+                              aria-label={`Edit ${userDisplayName(user)}'s state`}
                               className="px-2 py-1 rounded text-xs border border-[#CBD5E1] dark:border-[#30414D] bg-[#F5F7F8] dark:bg-[#101820] text-[#102A43] dark:text-[#F2F6F8] w-full"
                             />
                             <input
@@ -526,7 +535,7 @@ export function AdminUsersPage() {
                                 handleProfileChange('lga', e.target.value)
                               }
                               placeholder="LGA"
-                              aria-label={`Edit ${user.name}'s LGA`}
+                              aria-label={`Edit ${userDisplayName(user)}'s LGA`}
                               className="px-2 py-1 rounded text-xs border border-[#CBD5E1] dark:border-[#30414D] bg-[#F5F7F8] dark:bg-[#101820] text-[#102A43] dark:text-[#F2F6F8] w-full"
                             />
                             <button
@@ -547,17 +556,17 @@ export function AdminUsersPage() {
                           </div>
                         ) : (
                           <div>
-                            <p className="font-semibold text-[#102A43] dark:text-[#F2F6F8] cursor-pointer" onClick={() => toggleHistory(user.id)}>
-                              {user.name}
+                            <p className="font-semibold text-[#102A43] dark:text-[#F2F6F8] cursor-pointer break-words" onClick={() => toggleHistory(user.id)}>
+                              {userDisplayName(user)}
                             </p>
-                            <p className="text-xs text-[#64748B] dark:text-[#A6B4BF]">
-                              Contact via platform (email private)
+                            <p className="text-xs text-[#64748B] dark:text-[#A6B4BF] break-words">
+                              {userSecondaryInfo(user)}
                             </p>
                           </div>
                         )}
                       </td>
                       <td className="px-5 py-4 text-xs text-[#263746] dark:text-[#A6B4BF]">
-                        {user.lga}, {user.state}
+                        {userJurisdictionLabel(user)}
                       </td>
                       <td className="px-5 py-4">
                         {user.role === USER_ROLES.AUTHORITY ? (
@@ -565,7 +574,7 @@ export function AdminUsersPage() {
                             value={user.organization_id ?? ''}
                             onChange={(e) => handleOrganizationChange(user, e.target.value)}
                             disabled={assigningUserId === user.id}
-                            aria-label={`Assign organization for ${user.name}`}
+                            aria-label={`Assign organization for ${userDisplayName(user)}`}
                             className="px-2 py-1 rounded text-xs border border-[#CBD5E1] dark:border-[#30414D] bg-white dark:bg-[#101820] text-[#102A43] dark:text-[#F2F6F8] max-w-[180px] disabled:opacity-50 disabled:cursor-not-allowed"
                           >
                             <option value="">Not assigned</option>
@@ -591,7 +600,7 @@ export function AdminUsersPage() {
                               handleRoleChange(user, e.target.value)
                             }
                             disabled={pendingUserId === user.id}
-                            aria-label={`Change ${user.name}'s role`}
+                            aria-label={`Change ${userDisplayName(user)}'s role`}
                             className={`px-2 py-1 rounded text-xs border transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${
                               pendingUserId === user.id
                                 ? 'border-[#CBD5E1] dark:border-[#30414D] bg-[#F5F7F8] dark:bg-[#101820]'
@@ -623,7 +632,7 @@ export function AdminUsersPage() {
                             type="button"
                             disabled={pendingUserId === user.id}
                             onClick={() => handleProfileEdit(user)}
-                            aria-label={`Edit ${user.name}'s profile`}
+                            aria-label={`Edit ${userDisplayName(user)}'s profile`}
                             className={`px-3 py-1.5 rounded text-xs font-medium border transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${
                               pendingUserId === user.id
                                 ? 'border-[#CBD5E1] dark:border-[#30414D] text-[#64748B] dark:text-[#A6B4BF] bg-[#F5F7F8] dark:bg-[#101820]'
@@ -644,8 +653,8 @@ export function AdminUsersPage() {
                             }
                             aria-label={
                               user.is_active
-                                ? `Suspend ${user.name}'s account`
-                                : `Activate ${user.name}'s account`
+                                ? `Suspend ${userDisplayName(user)}'s account`
+                              : `Activate ${userDisplayName(user)}'s account`
                             }
                             className={`px-3 py-1.5 rounded text-xs font-medium border transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${
                               pendingUserId === user.id
@@ -722,11 +731,11 @@ export function AdminUsersPage() {
               >
                 <div className="flex items-start justify-between gap-2">
                   <div>
-                    <p className="text-sm font-semibold text-[#102A43] dark:text-[#F2F6F8]">
-                      {user.name}
+                    <p className="text-sm font-semibold text-[#102A43] dark:text-[#F2F6F8] break-words">
+                      {userDisplayName(user)}
                     </p>
-                    <p className="text-xs text-[#64748B] dark:text-[#A6B4BF]">
-                      Contact via platform (email private)
+                    <p className="text-xs text-[#64748B] dark:text-[#A6B4BF] break-words">
+                      {userSecondaryInfo(user)}
                     </p>
                   </div>
                   <span
@@ -740,7 +749,7 @@ export function AdminUsersPage() {
                   </span>
                 </div>
                 <p className="text-xs text-[#64748B] dark:text-[#A6B4BF]">
-                  {user.lga}, {user.state}
+                  {userJurisdictionLabel(user)}
                 </p>
                 <div className="flex items-center justify-between gap-2 pt-2 border-t border-[#E2E8F0] dark:border-[#30414D]">
                   <span className="text-xs text-[#263746] dark:text-[#A6B4BF]">
@@ -751,7 +760,7 @@ export function AdminUsersPage() {
                       value={user.organization_id ?? ''}
                       onChange={(e) => handleOrganizationChange(user, e.target.value)}
                       disabled={assigningUserId === user.id}
-                      aria-label={`Assign organization for ${user.name}`}
+                      aria-label={`Assign organization for ${userDisplayName(user)}`}
                       className="px-2 py-1 rounded text-xs border border-[#CBD5E1] dark:border-[#30414D] bg-white dark:bg-[#101820] text-[#102A43] dark:text-[#F2F6F8] max-w-[55%] disabled:opacity-50 disabled:cursor-not-allowed"
                     >
                       <option value="">Not assigned</option>
@@ -772,7 +781,7 @@ export function AdminUsersPage() {
                     type="button"
                     disabled={pendingUserId === user.id}
                     onClick={() => handleProfileEdit(user)}
-                    aria-label={`Edit ${user.name}'s profile`}
+                    aria-label={`Edit ${userDisplayName(user)}'s profile`}
                     className={`flex-1 py-1.5 rounded text-xs font-medium border transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${
                       pendingUserId === user.id
                         ? 'border-[#CBD5E1] dark:border-[#30414D] text-[#64748B] dark:text-[#A6B4BF] bg-[#F5F7F8] dark:bg-[#101820]'
@@ -793,8 +802,8 @@ export function AdminUsersPage() {
                     }
                     aria-label={
                       user.is_active
-                        ? `Suspend ${user.name}'s account`
-                        : `Activate ${user.name}'s account`
+                        ? `Suspend ${userDisplayName(user)}'s account`
+                        : `Activate ${userDisplayName(user)}'s account`
                     }
                     className={`flex-1 py-1.5 rounded text-xs font-medium border transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${
                       pendingUserId === user.id
@@ -860,10 +869,10 @@ export function AdminUsersPage() {
             }
             message={
               confirmAction === 'activate'
-                ? `Activate "${confirmTarget?.name}" so they can access the platform again.`
+                ? `Activate "${confirmTarget ? userDisplayName(confirmTarget) : 'this account'}" so they can access the platform again.`
                 : confirmAction === 'suspend'
-                  ? `Suspend "${confirmTarget?.name}"? This will prevent the account from accessing the platform. Account data will not be deleted.`
-                  : `Change "${confirmTarget?.name}"'s role to "${confirmTarget?.pendingRole}"?`
+                  ? `Suspend "${confirmTarget ? userDisplayName(confirmTarget) : 'this account'}"? This will prevent the account from accessing the platform. Account data will not be deleted.`
+                  : `Change "${confirmTarget ? userDisplayName(confirmTarget) : 'this account'}"'s role to "${confirmTarget?.pendingRole}"?`
             }
             confirmLabel={
               confirmAction === 'activate'

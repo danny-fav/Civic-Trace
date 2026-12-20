@@ -15,6 +15,7 @@ import { LoginPage } from './pages/public/LoginPage.jsx';
 import { RegisterPage } from './pages/public/RegisterPage.jsx';
 import { ForgotPasswordPage } from './pages/public/ForgotPasswordPage.jsx';
 import { ResetPasswordPage } from './pages/public/ResetPasswordPage.jsx';
+import { AccountProfilePage } from './pages/public/AccountProfilePage.jsx';
 
 import { ResidentDashboardPage } from './pages/resident/ResidentDashboardPage.jsx';
 import { ResidentReportEditPage } from './pages/resident/ResidentReportEditPage.jsx';
@@ -185,6 +186,18 @@ function AppRoutes() {
                     allowedRoles={[USER_ROLES.RESIDENT, USER_ROLES.AUTHORITY]}
                   >
                     <OrganizationOnboardingPage />
+                  </ProtectedRoute>
+                }
+              />
+              <Route
+                path="/profile"
+                element={
+                  <ProtectedRoute
+                    allowedRoles={[USER_ROLES.RESIDENT, USER_ROLES.AUTHORITY, USER_ROLES.ADMIN]}
+                  >
+                    <PublicLayout>
+                      <AccountProfilePage />
+                    </PublicLayout>
                   </ProtectedRoute>
                 }
               />
