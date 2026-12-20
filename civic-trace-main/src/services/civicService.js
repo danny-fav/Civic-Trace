@@ -168,6 +168,11 @@ async function request(path, { method = 'GET', body, authToken, contentType = 'a
 /* ---------------------------------------------------------------- */
 
 export const authApi = {
+  appealSuspension: (payload) =>
+    request('/auth/account-appeal/', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   /**
    * Obtain a CSRF token before login/refresh/logout.
    */
@@ -314,6 +319,11 @@ export const reportsApi = {
       method: 'POST',
       body: formData,
       contentType: null, // Let the browser set multipart boundary
+      authToken,
+    }),
+  deletePhoto: (reportId, photoId, authToken = null) =>
+    request(`/reports/${reportId}/photos/${photoId}/`, {
+      method: 'DELETE',
       authToken,
     }),
 
@@ -474,6 +484,22 @@ export const adminReportsApi = {
 /* ---------------------------------------------------------------- */
 /*  Admin Users                                                     */
 /* ---------------------------------------------------------------- */
+
+export const accountAppealsApi = {
+  list: (params = {}, authToken = null) => {
+    const query = new URLSearchParams(params).toString();
+    return request(`/admin/account-appeals/${query ? `?${query}` : ''}`, {
+      method: 'GET',
+      authToken,
+    });
+  },
+  decide: (appealId, payload, authToken = null) =>
+    request(`/admin/account-appeals/${appealId}/`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+      authToken,
+    }),
+};
 
 /**
  * Admin user management APIs.
@@ -1055,6 +1081,14 @@ export const triageApi = {
 /* ---------------------------------------------------------------- */
 /*  AI triage copilot (Phase 10)                                    */
 /* ---------------------------------------------------------------- */
+
+export const chatApi = {
+  send: (message, history = []) =>
+    request('/chat/', {
+      method: 'POST',
+      body: JSON.stringify({ message, history }),
+    }),
+};
 
 /**
  * Advisory AI suggestions. Generation (POST) is throttled server-side to

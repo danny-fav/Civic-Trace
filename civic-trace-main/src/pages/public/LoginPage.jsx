@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { AlertCircle, Eye, EyeOff } from 'lucide-react';
 import { useAppState } from '../../context/AppStateContext.jsx';
+import { authApi } from '../../services/civicService.js';
 import { resolvePostLoginPath, validateLoginForm } from '../../utils/reportLogic.js';
 
 export function LoginPage() {
@@ -15,6 +16,36 @@ export function LoginPage() {
   const [rememberMe, setRememberMe] = useState(true);
   const [errors, setErrors] = useState({});
   const [submitting, setSubmitting] = useState(false);
+  const [appealOpen, setAppealOpen] = useState(false);
+  const [appealMessage, setAppealMessage] = useState('');
+  const [appealSending, setAppealSending] = useState(false);
+  const [appealResult, setAppealResult] = useState(null);
+
+  const handleAppealSubmit = async (event) => {
+    event.preventDefault();
+    if (appealMessage.trim().length < 20) {
+      setAppealResult({
+        error: 'Please explain the appeal in at least 20 characters.',
+      });
+      return;
+    }
+    setAppealSending(true);
+    setAppealResult(null);
+    try {
+      const result = await authApi.appealSuspension({
+        email,
+        message: appealMessage.trim(),
+      });
+      setAppealResult({ success: result.detail });
+      setAppealMessage('');
+    } catch (err) {
+      setAppealResult({
+        error: err?.data?.detail || 'Unable to submit the appeal. Please try again.',
+      });
+    } finally {
+      setAppealSending(false);
+    }
+  };
 
   const handleSubmit = async (e) => {
     e.preventDefault();
@@ -67,6 +98,47 @@ export function LoginPage() {
           <div className="p-3 rounded bg-[#FEF3F2] dark:bg-[#4C1D1D] border border-[#FCA5A5] dark:border-[#7F1D1D] text-sm text-[#991B1B] dark:text-[#FCA5A5] flex items-center gap-2">
             <AlertCircle className="w-4 h-4" />
             {authError}
+          </div>
+        )}
+
+        {authError === 'Your account has been suspended.' && (
+          <div className="rounded-lg border border-[#CBD5E1] dark:border-[#30414D] bg-[#F8FAFB] dark:bg-[#101820] p-4">
+            <button
+              type="button"
+              onClick={() => setAppealOpen((open) => !open)}
+              className="text-sm font-semibold text-[#168C83] dark:text-[#35B8A9] hover:underline"
+            >
+              {appealOpen ? 'Hide appeal form' : 'Seek an appeal'}
+            </button>
+            {appealOpen && (
+              <form onSubmit={handleAppealSubmit} className="mt-3 space-y-3">
+                <label htmlFor="appeal-message" className="block text-xs font-medium text-[#263746] dark:text-[#D4DEE5]">
+                  Explain why the suspension should be reviewed
+                </label>
+                <textarea
+                  id="appeal-message"
+                  value={appealMessage}
+                  onChange={(event) => setAppealMessage(event.target.value)}
+                  rows={4}
+                  maxLength={2000}
+                  placeholder="Include relevant details, but do not share passwords or sensitive account credentials."
+                  className="w-full rounded border border-[#CBD5E1] px-3 py-2 text-sm dark:border-[#30414D] dark:bg-[#192630] dark:text-[#F2F6F8]"
+                />
+                {appealResult?.error && (
+                  <p className="text-xs text-red-700 dark:text-red-300">{appealResult.error}</p>
+                )}
+                {appealResult?.success && (
+                  <p className="text-xs text-emerald-700 dark:text-emerald-300">{appealResult.success}</p>
+                )}
+                <button
+                  type="submit"
+                  disabled={appealSending}
+                  className="rounded bg-[#168C83] px-4 py-2 text-xs font-semibold text-white disabled:opacity-50 dark:bg-[#35B8A9] dark:text-[#101820]"
+                >
+                  {appealSending ? 'Submitting…' : 'Submit appeal'}
+                </button>
+              </form>
+            )}
           </div>
         )}
 

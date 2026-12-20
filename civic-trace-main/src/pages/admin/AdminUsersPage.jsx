@@ -10,7 +10,7 @@ import { ConfirmDialog } from '../../components/ConfirmDialog.jsx';
 import { DashboardLayout } from '../../components/DashboardLayout.jsx';
 import { EmptyState, ErrorBanner } from '../../components/StateFeedback.jsx';
 import { useAppState } from '../../context/AppStateContext.jsx';
-import { adminUsersApi, onboardingApi } from '../../services/civicService.js';
+import { accountAppealsApi, adminUsersApi, onboardingApi } from '../../services/civicService.js';
 import {
   userDisplayName,
   userJurisdictionLabel,
@@ -49,6 +49,9 @@ export function AdminUsersPage() {
 
   const [organizations, setOrganizations] = useState([]);
   const [assigningUserId, setAssigningUserId] = useState(null);
+  const [appeals, setAppeals] = useState([]);
+  const [appealsLoading, setAppealsLoading] = useState(true);
+  const [appealProcessingId, setAppealProcessingId] = useState(null);
 
   const requestSeq = useRef(0);
 
@@ -70,6 +73,27 @@ export function AdminUsersPage() {
       cancelled = true;
     };
   }, [accessToken]);
+
+  const fetchAppeals = useCallback(async () => {
+    if (!accessToken) {
+      setAppealsLoading(false);
+      setAppeals([]);
+      return;
+    }
+    setAppealsLoading(true);
+    try {
+      const data = await accountAppealsApi.list({ status: 'pending' }, accessToken);
+      setAppeals(Array.isArray(data?.results) ? data.results : []);
+    } catch {
+      setAppeals([]);
+    } finally {
+      setAppealsLoading(false);
+    }
+  }, [accessToken]);
+
+  useEffect(() => {
+    fetchAppeals();
+  }, [fetchAppeals]);
 
   const fetchUsers = useCallback(async () => {
     if (!accessToken) {
@@ -420,6 +444,29 @@ export function AdminUsersPage() {
     { value: USER_ROLES.ADMIN, label: 'Platform Admin' },
   ];
 
+  const handleAppealDecision = useCallback(async (appeal, reactivate) => {
+    setAppealProcessingId(appeal.id);
+    setUserActionError(null);
+    try {
+      await accountAppealsApi.decide(
+        appeal.id,
+        {
+          reactivate,
+          review_note: reactivate
+            ? 'Appeal accepted; account reactivated.'
+            : 'Appeal reviewed and rejected.',
+        },
+        accessToken
+      );
+      await fetchAppeals();
+      await fetchUsers();
+    } catch (err) {
+      setUserActionError(err?.data?.detail || 'Unable to review the appeal.');
+    } finally {
+      setAppealProcessingId(null);
+    }
+  }, [accessToken, fetchAppeals, fetchUsers]);
+
   return (
     <DashboardLayout
       roleScope="admin"
@@ -466,6 +513,54 @@ export function AdminUsersPage() {
         </select>
       </section>
 
+      {!appealsLoading && appeals.length > 0 && (
+        <section className="rounded-lg border border-amber-200 bg-amber-50 p-4 dark:border-amber-800 dark:bg-amber-950/20">
+          <div className="mb-3">
+            <h2 className="text-sm font-semibold text-[#102A43] dark:text-[#F2F6F8]">
+              Suspension appeals
+            </h2>
+            <p className="mt-0.5 text-xs text-[#64748B] dark:text-[#A6B4BF]">
+              Review suspended-account requests before changing account access.
+            </p>
+          </div>
+          <div className="space-y-2">
+            {appeals.map((appeal) => (
+              <div key={appeal.id} className="flex flex-col gap-3 rounded-lg border border-[#E2E8F0] bg-white p-3 sm:flex-row sm:items-start sm:justify-between dark:border-[#30414D] dark:bg-[#192630]">
+                <div className="min-w-0">
+                  <p className="text-sm font-semibold text-[#102A43] dark:text-[#F2F6F8]">
+                    {appeal.email}
+                  </p>
+                  <p className="mt-1 whitespace-pre-wrap text-xs leading-relaxed text-[#64748B] dark:text-[#A6B4BF]">
+                    {appeal.message}
+                  </p>
+                  <p className="mt-1 text-[11px] text-[#94A3B8]">
+                    Submitted {new Date(appeal.submitted_at).toLocaleString()}
+                  </p>
+                </div>
+                <div className="flex shrink-0 gap-2">
+                  <button
+                    type="button"
+                    disabled={appealProcessingId === appeal.id}
+                    onClick={() => handleAppealDecision(appeal, true)}
+                    className="rounded bg-[#168C83] px-3 py-2 text-xs font-semibold text-white disabled:opacity-50 dark:bg-[#35B8A9] dark:text-[#101820]"
+                  >
+                    {appealProcessingId === appeal.id ? 'Reviewing…' : 'Accept & reactivate'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={appealProcessingId === appeal.id}
+                    onClick={() => handleAppealDecision(appeal, false)}
+                    className="rounded border border-red-300 px-3 py-2 text-xs font-semibold text-red-700 disabled:opacity-50 dark:border-red-800 dark:text-red-300"
+                  >
+                    Reject
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
       {usersLoading ? (
         <div className="h-64 flex items-center justify-center">
           <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-[#168C83] dark:border-[#35B8A9]" />
@@ -506,64 +601,14 @@ export function AdminUsersPage() {
                   <>
                     <tr>
                       <td className="px-5 py-4">
-                        {profileEditUserId === user.id ? (
-                          <div className="flex items-start gap-2">
-                            <input
-                              type="text"
-                              value={profileEditData.name ?? user.name}
-                              onChange={(e) =>
-                                handleProfileChange('name', e.target.value)
-                              }
-                              placeholder="Name"
-                              aria-label={`Edit ${userDisplayName(user)}'s name`}
-                              className="px-2 py-1 rounded text-xs border border-[#CBD5E1] dark:border-[#30414D] bg-[#F5F7F8] dark:bg-[#101820] text-[#102A43] dark:text-[#F2F6F8] w-full"
-                            />
-                            <input
-                              type="text"
-                              value={profileEditData.state ?? user.state}
-                              onChange={(e) =>
-                                handleProfileChange('state', e.target.value)
-                              }
-                              placeholder="State"
-                              aria-label={`Edit ${userDisplayName(user)}'s state`}
-                              className="px-2 py-1 rounded text-xs border border-[#CBD5E1] dark:border-[#30414D] bg-[#F5F7F8] dark:bg-[#101820] text-[#102A43] dark:text-[#F2F6F8] w-full"
-                            />
-                            <input
-                              type="text"
-                              value={profileEditData.lga ?? user.lga}
-                              onChange={(e) =>
-                                handleProfileChange('lga', e.target.value)
-                              }
-                              placeholder="LGA"
-                              aria-label={`Edit ${userDisplayName(user)}'s LGA`}
-                              className="px-2 py-1 rounded text-xs border border-[#CBD5E1] dark:border-[#30414D] bg-[#F5F7F8] dark:bg-[#101820] text-[#102A43] dark:text-[#F2F6F8] w-full"
-                            />
-                            <button
-                              type="button"
-                              disabled={pendingUserId === user.id}
-                              onClick={() => handleProfileSave(user)}
-                              className="px-2 py-1 rounded text-xs font-medium border-[#2563EB] text-[#2563EB] hover:bg-[#2563EB]/10 disabled:opacity-50 disabled:cursor-not-allowed"
-                            >
-                              Save
-                            </button>
-                            <button
-                              type="button"
-                              onClick={handleProfileCancel}
-                              className="px-2 py-1 rounded text-xs font-medium border border-[#64748B] text-[#64748B] hover:bg-[#F5F7F8]"
-                            >
-                              Cancel
-                            </button>
-                          </div>
-                        ) : (
-                          <div>
-                            <p className="font-semibold text-[#102A43] dark:text-[#F2F6F8] cursor-pointer break-words" onClick={() => toggleHistory(user.id)}>
-                              {userDisplayName(user)}
-                            </p>
+                        <div>
+                          <p className="font-semibold text-[#102A43] dark:text-[#F2F6F8] cursor-pointer break-words" onClick={() => toggleHistory(user.id)}>
+                            {userDisplayName(user)}
+                          </p>
                             <p className="text-xs text-[#64748B] dark:text-[#A6B4BF] break-words">
                               {userSecondaryInfo(user)}
                             </p>
                           </div>
-                        )}
                       </td>
                       <td className="px-5 py-4 text-xs text-[#263746] dark:text-[#A6B4BF]">
                         {userJurisdictionLabel(user)}
@@ -628,23 +673,6 @@ export function AdminUsersPage() {
                       </td>
                       <td className="px-5 py-4">
                         <div className="flex items-center gap-2">
-                          <button
-                            type="button"
-                            disabled={pendingUserId === user.id}
-                            onClick={() => handleProfileEdit(user)}
-                            aria-label={`Edit ${userDisplayName(user)}'s profile`}
-                            className={`px-3 py-1.5 rounded text-xs font-medium border transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${
-                              pendingUserId === user.id
-                                ? 'border-[#CBD5E1] dark:border-[#30414D] text-[#64748B] dark:text-[#A6B4BF] bg-[#F5F7F8] dark:bg-[#101820]'
-                                : 'border-[#2563EB] text-[#2563EB] hover:bg-[#2563EB]/10 dark:hover:bg-[#2563EB]/20'
-                            }`}
-                          >
-                            {pendingUserId === user.id ? (
-                              <Loader2 className="w-3 h-3 animate-spin" />
-                            ) : (
-                              'Edit'
-                            )}
-                          </button>
                           <button
                             type="button"
                             disabled={pendingUserId === user.id}
@@ -777,23 +805,6 @@ export function AdminUsersPage() {
                   )}
                 </div>
                 <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    disabled={pendingUserId === user.id}
-                    onClick={() => handleProfileEdit(user)}
-                    aria-label={`Edit ${userDisplayName(user)}'s profile`}
-                    className={`flex-1 py-1.5 rounded text-xs font-medium border transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${
-                      pendingUserId === user.id
-                        ? 'border-[#CBD5E1] dark:border-[#30414D] text-[#64748B] dark:text-[#A6B4BF] bg-[#F5F7F8] dark:bg-[#101820]'
-                        : 'border-[#2563EB] text-[#2563EB] hover:bg-[#2563EB]/10 dark:hover:bg-[#2563EB]/20'
-                    }`}
-                  >
-                    {pendingUserId === user.id ? (
-                      <Loader2 className="w-3 h-3 animate-spin mx-auto" />
-                    ) : (
-                      'Edit profile'
-                    )}
-                  </button>
                   <button
                     type="button"
                     disabled={pendingUserId === user.id}

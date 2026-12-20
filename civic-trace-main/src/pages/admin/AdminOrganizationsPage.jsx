@@ -51,6 +51,7 @@ export function AdminOrganizationsPage() {
   const [claimConfirmOpen, setClaimConfirmOpen] = useState(false);
   const [claimConfirmTarget, setClaimConfirmTarget] = useState(null);
   const [claimConfirmAction, setClaimConfirmAction] = useState(null); // 'approve' | 'reject'
+  const [claimProcessing, setClaimProcessing] = useState(false);
 
   const requestSeq = useRef(0);
 
@@ -233,7 +234,9 @@ export function AdminOrganizationsPage() {
   const handleApproval = useCallback((org, nextStatus) => {
     setOrgActionError(null);
     setOrgSuccess(null);
-    setPendingDecision(org, nextStatus);
+    setConfirmTarget(org);
+    setConfirmAction(nextStatus === 'approved' ? 'approve' : 'reject');
+    setConfirmOpen(true);
   }, []);
 
   const [pendingDecision, setPendingDecision] = useState(null);
@@ -250,7 +253,7 @@ export function AdminOrganizationsPage() {
     const nextStatus = confirmAction === 'approve' ? 'approved' : 'rejected';
 
     setOrgActionError(null);
-    setPendingDecision(null);
+    setPendingDecision({ id: orgId, nextStatus });
 
     try {
       const updated = await organizationsApi.updateApproval(orgId, nextStatus, accessToken);
@@ -284,6 +287,7 @@ export function AdminOrganizationsPage() {
 
       setOrgActionError(message);
     } finally {
+      setPendingDecision(null);
       setConfirmOpen(false);
       setConfirmTarget(null);
       setConfirmAction(null);
@@ -315,6 +319,7 @@ export function AdminOrganizationsPage() {
     const claimId = claimConfirmTarget.id;
     const status = claimConfirmAction === 'approve' ? 'approved' : 'rejected';
     setClaimActionError(null);
+    setClaimProcessing(true);
     try {
       await onboardingApi.decideClaim(claimId, { status }, accessToken);
       setClaimSuccess(
@@ -341,6 +346,7 @@ export function AdminOrganizationsPage() {
       }
       setClaimActionError(message);
     } finally {
+      setClaimProcessing(false);
       setClaimConfirmOpen(false);
       setClaimConfirmTarget(null);
       setClaimConfirmAction(null);
@@ -607,8 +613,15 @@ export function AdminOrganizationsPage() {
       ) : null}
 
       {orgsLoading ? (
-        <div className="h-64 flex items-center justify-center">
-          <LoadingSkeleton rows={3} />
+        <div className="space-y-3" aria-label="Loading organizations" aria-busy="true">
+          {[1, 2, 3].map((item) => (
+            <div
+              key={item}
+              className="rounded-lg border border-[#E2E8F0] bg-white p-4 dark:border-[#30414D] dark:bg-[#192630]"
+            >
+              <LoadingSkeleton rows={2} />
+            </div>
+          ))}
         </div>
       ) : orgsError ? (
         <ErrorBanner
@@ -965,6 +978,7 @@ export function AdminOrganizationsPage() {
             }
             confirmLabel={confirmAction === 'approve' ? 'Approve agency' : 'Reject agency'}
             destructive={confirmAction === 'reject'}
+            busy={Boolean(pendingDecision)}
             onConfirm={handleConfirm}
             onCancel={handleCancel}
           />
@@ -983,6 +997,7 @@ export function AdminOrganizationsPage() {
             }
             confirmLabel={claimConfirmAction === 'approve' ? 'Approve claim' : 'Reject claim'}
             destructive={claimConfirmAction === 'reject'}
+            busy={claimProcessing}
             onConfirm={handleClaimConfirm}
             onCancel={handleClaimCancel}
           />

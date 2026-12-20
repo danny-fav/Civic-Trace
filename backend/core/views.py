@@ -6,6 +6,7 @@ endpoints. Stage 4E.1 adds report and category endpoints.
 
 import hashlib
 import logging
+import re
 import secrets
 import time
 from datetime import timedelta
@@ -13,6 +14,7 @@ from datetime import timedelta
 from decimal import Decimal, InvalidOperation
 from django.conf import settings
 from django.contrib.auth import get_user_model
+from django.contrib.auth.hashers import check_password
 from django.core.exceptions import ValidationError
 from django.core.mail import send_mail
 from django.http import HttpResponse
@@ -29,6 +31,7 @@ from rest_framework.throttling import AnonRateThrottle, UserRateThrottle
 from rest_framework_simplejwt.tokens import RefreshToken
 
 from core.models import (
+    AccountAppeal,
     AI_SUGGESTION_CATEGORY,
     AI_SUGGESTION_PRIORITY,
     AI_SUGGESTION_STATUS_ACCEPTED,
@@ -75,6 +78,7 @@ from core.ai import (
     AIProviderError,
     AIUnavailableError,
     ai_status_payload,
+    generate_chat_answer,
     generate_ai_suggestions_for_report,
 )
 from core.analytics import build_analytics, build_reports_csv
@@ -250,6 +254,12 @@ class AISuggestionRateThrottle(UserRateThrottle):
         return super().allow_request(request, view)
 
 
+class ChatRateThrottle(AnonRateThrottle):
+    """Throttle public chatbot requests: 30 per minute per client IP."""
+
+    rate = "30/min"
+
+
 def _refresh_triage_safe(report):
     """Refresh deterministic triage without breaking the primary request."""
     try:
@@ -378,6 +388,116 @@ def health(request):
     return Response({"status": "ok", "service": "civictrace-backend"})
 
 
+@api_view(["POST"])
+@permission_classes([AllowAny])
+@throttle_classes([ChatRateThrottle])
+def public_chat(request):
+    """Answer CivicTrace navigation and public report questions."""
+    message = str(request.data.get("message") or "").strip()
+    history = request.data.get("history")
+    if not message:
+        return Response(
+            {"detail": "Message is required."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+    if len(message) > 500:
+        return Response(
+            {"detail": "Message must be 500 characters or fewer."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+    if not isinstance(history, list):
+        history = []
+
+    visible_reports = Report.objects.filter(is_hidden=False)
+    categories = list(
+        Category.objects.filter(is_active=True)
+        .order_by("name")
+        .values_list("name", flat=True)
+    )
+    context = {
+        "visible_report_count": visible_reports.count(),
+        "categories": categories,
+        "statuses": [
+            "Submitted",
+            "Under Review",
+            "Needs Information",
+            "Accepted",
+            "In Progress",
+            "Resolved",
+            "Rejected",
+        ],
+    }
+
+    reference_match = re.search(r"\bCT-\d{4}-\d{4}\b", message.upper())
+    if reference_match:
+        report = visible_reports.filter(reference=reference_match.group(0)).first()
+        if report:
+            context["matched_report"] = {
+                "reference": report.reference,
+                "title": report.title,
+                "category": report.category.name,
+                "status": report.status,
+                "state": report.state,
+                "lga": report.lga,
+                "location": report.location,
+                "updated_at": report.updated_at.isoformat(),
+            }
+
+    try:
+        result = generate_chat_answer(message, history=history, context=context)
+        if reference_match and "matched_report" in context:
+            report_context = context["matched_report"]
+            result["answer"] = (
+                f"{report_context['reference']} is “{report_context['title']}”, "
+                f"reported under {report_context['category']} in "
+                f"{report_context['lga']}, {report_context['state']}. "
+                f"Current status: {report_context['status']}."
+            )
+        lower_message = message.lower()
+        if reference_match:
+            suggested_questions = [
+                "What is the status of this report?",
+                "How do report updates work?",
+                "Can I support this report?",
+            ]
+        elif "report" in lower_message or "submit" in lower_message:
+            suggested_questions = [
+                "What details should I include?",
+                "Which category should I choose?",
+                "Can I add photos to a report?",
+            ]
+        elif "status" in lower_message or "track" in lower_message:
+            suggested_questions = [
+                "How do I find my report?",
+                "What does In Progress mean?",
+                "Can I receive report updates?",
+            ]
+        elif "find" in lower_message or "search" in lower_message:
+            suggested_questions = [
+                "How do I search by location?",
+                "How do I filter report categories?",
+                "How do I report a similar issue?",
+            ]
+        else:
+            suggested_questions = [
+                "How do I report an issue?",
+                "How can I find existing reports?",
+                "Explain report statuses",
+            ]
+        result["suggested_questions"] = suggested_questions
+        return Response(result, status=status.HTTP_200_OK)
+    except AIProviderError as exc:
+        return Response(
+            {
+                "detail": str(exc),
+                "answer": "The live assistant is temporarily unavailable. CivicTrace navigation and report guidance remain available.",
+                "provider": "heuristic",
+                "model": "civictrace-heuristic-v1",
+            },
+            status=status.HTTP_503_SERVICE_UNAVAILABLE,
+        )
+
+
 def _database_ready():
     """Return True when a trivial query succeeds against the default DB."""
     try:
@@ -459,6 +579,23 @@ def login(request):
     """
     from core.serializers import LoginSerializer
 
+    submitted_email = str(request.data.get("email") or "").strip().lower()
+    submitted_password = str(request.data.get("password") or "")
+    inactive_user = User.objects.filter(email__iexact=submitted_email).first()
+    if (
+        inactive_user is not None
+        and not inactive_user.is_active
+        and check_password(submitted_password, inactive_user.password)
+    ):
+        return Response(
+            {
+                "detail": "Your account has been suspended.",
+                "code": "account_suspended",
+                "appeal_allowed": True,
+            },
+            status=status.HTTP_403_FORBIDDEN,
+        )
+
     serializer = LoginSerializer(
         data=request.data, context={"request": request}
     )
@@ -483,6 +620,40 @@ def login(request):
         path="/",
     )
     return response
+
+
+@api_view(["POST"])
+@permission_classes([AllowAny])
+@throttle_classes([PasswordResetRateThrottle])
+def account_appeal(request):
+    """Submit an appeal for a suspended account."""
+    email = str(request.data.get("email") or "").strip().lower()
+    message = str(request.data.get("message") or "").strip()
+    if not email:
+        return Response(
+            {"detail": "Email address is required."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+    if len(message) < 20:
+        return Response(
+            {"detail": "Please explain the appeal in at least 20 characters."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+    if len(message) > 2000:
+        return Response(
+            {"detail": "The appeal must be 2000 characters or fewer."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    user = User.objects.filter(email__iexact=email).first()
+    if user is not None and not user.is_active:
+        AccountAppeal.objects.create(email=user.email, message=message)
+    return Response(
+        {
+            "detail": "If this is a suspended CivicTrace account, its appeal has been submitted for review.",
+        },
+        status=status.HTTP_200_OK,
+    )
 
 
 @api_view(["POST"])
@@ -1339,6 +1510,46 @@ def report_photos_list_create(request, report_id):
         {"detail": "Unable to process upload. Please try again."},
         status=status.HTTP_409_CONFLICT,
     )
+
+
+@api_view(["DELETE"])
+@permission_classes([IsAuthenticated])
+def report_photo_delete(request, report_id, photo_id):
+    """Remove one photo while a resident can still edit the report."""
+    try:
+        report = Report.objects.get(id=report_id)
+    except Report.DoesNotExist:
+        return Response(
+            {"detail": "Report not found."},
+            status=status.HTTP_404_NOT_FOUND,
+        )
+    if report.reporter_id != request.user.id:
+        return Response(
+            {"detail": "You must be the reporter of this report."},
+            status=status.HTTP_403_FORBIDDEN,
+        )
+    if report.status != "Submitted":
+        return Response(
+            {"detail": "Photos can only be changed while the report is Submitted."},
+            status=status.HTTP_403_FORBIDDEN,
+        )
+    try:
+        photo = ReportPhoto.objects.get(id=photo_id, report=report)
+    except ReportPhoto.DoesNotExist:
+        return Response(
+            {"detail": "Photo not found."},
+            status=status.HTTP_404_NOT_FOUND,
+        )
+
+    stored_file = getattr(photo, "image", None)
+    stored_name = stored_file.name if stored_file else None
+    photo.delete()
+    if stored_name and stored_file and hasattr(stored_file, "storage"):
+        try:
+            stored_file.storage.delete(stored_name)
+        except Exception:
+            logger.exception("report_photo_storage_delete_failed")
+    return Response(status=status.HTTP_204_NO_CONTENT)
 
 
 # --- Stage 4E.3: Authority and admin report workflow views ---
@@ -2698,6 +2909,65 @@ def admin_user_organization_update(request, user_id):
     target.refresh_from_db()
     return Response(
         AdminUserListSerializer(target).data, status=status.HTTP_200_OK
+    )
+
+
+@api_view(["GET"])
+@permission_classes([IsPlatformAdmin])
+def admin_account_appeals(request):
+    """List account suspension appeals for platform review."""
+    status_filter = str(request.query_params.get("status") or "pending").strip().lower()
+    queryset = AccountAppeal.objects.all().select_related("reviewed_by")
+    if status_filter in ("pending", "reviewed"):
+        queryset = queryset.filter(status=status_filter)
+    data = [
+        {
+            "id": appeal.id,
+            "email": appeal.email,
+            "message": appeal.message,
+            "status": appeal.status,
+            "submitted_at": appeal.submitted_at.isoformat(),
+            "reviewed_at": appeal.reviewed_at.isoformat() if appeal.reviewed_at else None,
+            "review_note": appeal.review_note,
+            "reviewed_by": appeal.reviewed_by.email if appeal.reviewed_by else None,
+        }
+        for appeal in queryset[:100]
+    ]
+    return Response({"results": data, "count": len(data)}, status=status.HTTP_200_OK)
+
+
+@api_view(["PATCH"])
+@permission_classes([IsPlatformAdmin])
+def admin_account_appeal_decide(request, appeal_id):
+    """Mark an appeal reviewed. Optionally reactivate the suspended account."""
+    try:
+        appeal = AccountAppeal.objects.select_related("reviewed_by").get(id=appeal_id)
+    except AccountAppeal.DoesNotExist:
+        return Response(
+            {"detail": "Appeal not found."},
+            status=status.HTTP_404_NOT_FOUND,
+        )
+    note = str(request.data.get("review_note") or "").strip()
+    reactivate = request.data.get("reactivate") is True
+    appeal.status = AccountAppeal.STATUS_REVIEWED
+    appeal.reviewed_by = request.user
+    appeal.reviewed_at = timezone.now()
+    appeal.review_note = note[:500]
+    appeal.save(update_fields=["status", "reviewed_by", "reviewed_at", "review_note"])
+
+    if reactivate:
+        user = User.objects.filter(email__iexact=appeal.email).first()
+        if user is not None and not user.is_active:
+            reactivate_user(user, changed_by=request.user, reason=note or "Suspension appeal reviewed")
+    return Response(
+        {
+            "id": appeal.id,
+            "email": appeal.email,
+            "status": appeal.status,
+            "review_note": appeal.review_note,
+            "reactivated": bool(reactivate),
+        },
+        status=status.HTTP_200_OK,
     )
 
 

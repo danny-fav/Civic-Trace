@@ -212,6 +212,41 @@ class OrganizationClaimRequest(models.Model):
         )
 
 
+class AccountAppeal(models.Model):
+    """Appeal submitted by a suspended account."""
+
+    STATUS_PENDING = "pending"
+    STATUS_REVIEWED = "reviewed"
+    STATUS_CHOICES = [
+        (STATUS_PENDING, "Pending"),
+        (STATUS_REVIEWED, "Reviewed"),
+    ]
+
+    email = models.EmailField(db_index=True)
+    message = models.TextField(max_length=2000)
+    status = models.CharField(
+        max_length=20,
+        choices=STATUS_CHOICES,
+        default=STATUS_PENDING,
+    )
+    submitted_at = models.DateTimeField(auto_now_add=True)
+    reviewed_by = models.ForeignKey(
+        User,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="reviewed_account_appeals",
+    )
+    reviewed_at = models.DateTimeField(null=True, blank=True)
+    review_note = models.CharField(max_length=500, blank=True, default="")
+
+    class Meta:
+        ordering = ["-submitted_at"]
+
+    def __str__(self):
+        return f"{self.email} appeal ({self.status})"
+
+
 class PasswordResetToken(models.Model):
     """Single-use, expiring password-reset token stored as a SHA-256 hash.
 

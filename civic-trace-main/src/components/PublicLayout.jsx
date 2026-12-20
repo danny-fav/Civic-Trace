@@ -350,13 +350,18 @@ export function PublicLayout({ children }) {
                   </Link>
                 </li>
                 <li>
-                  <Link to="/about#privacy" className="hover:text-[#168C83] dark:hover:text-[#35B8A9]">
-                    Privacy Policy (NDPR)
+                  <Link to="/legal/privacy" className="hover:text-[#168C83] dark:hover:text-[#35B8A9]">
+                    Privacy Policy
                   </Link>
                 </li>
                 <li>
-                  <Link to="/about#terms" className="hover:text-[#168C83] dark:hover:text-[#35B8A9]">
+                  <Link to="/legal/terms" className="hover:text-[#168C83] dark:hover:text-[#35B8A9]">
                     Terms of Use
+                  </Link>
+                </li>
+                <li>
+                  <Link to="/legal/cookies" className="hover:text-[#168C83] dark:hover:text-[#35B8A9]">
+                    Cookie Policy
                   </Link>
                 </li>
               </ul>

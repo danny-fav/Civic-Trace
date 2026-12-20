@@ -4,6 +4,7 @@ import { ThemeProvider } from './context/ThemeContext.jsx';
 import { AppStateProvider, useAppState } from './context/AppStateContext.jsx';
 import { PublicLayout } from './components/PublicLayout.jsx';
 import { ProtectedRoute, AuthRoute } from './components/ProtectedRoute.jsx';
+import { CivicChatBot } from './components/CivicChatBot.jsx';
 import { USER_ROLES } from './utils/civicConstants.js';
 
 import { HomePage } from './pages/public/HomePage.jsx';
@@ -11,6 +12,7 @@ import { ExploreReportsPage } from './pages/public/ExploreReportsPage.jsx';
 import { ReportDetailsPage } from './pages/public/ReportDetailsPage.jsx';
 import { SubmitReportPage } from './pages/public/SubmitReportPage.jsx';
 import { AboutPage } from './pages/public/AboutPage.jsx';
+import { LegalPage } from './pages/public/LegalPage.jsx';
 import { LoginPage } from './pages/public/LoginPage.jsx';
 import { RegisterPage } from './pages/public/RegisterPage.jsx';
 import { ForgotPasswordPage } from './pages/public/ForgotPasswordPage.jsx';
@@ -78,6 +80,7 @@ function AppRoutes() {
   return (
     <BrowserRouter>
           <ScrollToTop />
+          <CivicChatBot />
           {/* While the session is being restored, show a neutral loading
               state so protected pages never flash before auth resolves. */}
           {isAuthLoading ? (
@@ -134,6 +137,14 @@ function AppRoutes() {
                 element={
                   <PublicLayout>
                     <AboutPage />
+                  </PublicLayout>
+                }
+              />
+              <Route
+                path="/legal/:document"
+                element={
+                  <PublicLayout>
+                    <LegalPage />
                   </PublicLayout>
                 }
               />

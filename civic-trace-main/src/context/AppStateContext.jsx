@@ -94,9 +94,11 @@ export function AppStateProvider({ children }) {
         setCurrentUser(null);
         setUnreadCount(0);
         setAuthError(
-          err.status === 400 || err.status === 401
-            ? 'Invalid email or password.'
-            : 'Unable to sign in. Please try again.'
+          err.status === 403
+            ? 'Your account has been suspended.'
+            : err.status === 400 || err.status === 401
+              ? 'Invalid email or password.'
+              : 'Unable to sign in. Please try again.'
         );
         throw err;
       }

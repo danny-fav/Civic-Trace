@@ -259,8 +259,14 @@ export function RegisterPage() {
                     className="w-4 h-4 mt-0.5 accent-[#168C83]"
                   />
                   <span>
-                    I agree to the CivicTrace Terms of Use and Nigeria Data Protection (NDPR) privacy
-                    standards.
+                    I agree to the{' '}
+                    <Link to="/legal/terms" target="_blank" className="font-semibold text-[#168C83] dark:text-[#35B8A9] hover:underline">
+                      Terms of Use
+                    </Link>{' '}
+                    and{' '}
+                    <Link to="/legal/privacy" target="_blank" className="font-semibold text-[#168C83] dark:text-[#35B8A9] hover:underline">
+                      Privacy Policy
+                    </Link>.
                   </span>
                 </label>
                 {errors.acceptTerms && (

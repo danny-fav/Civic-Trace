@@ -10,6 +10,7 @@ export function ConfirmDialog({
   destructive = false,
   onConfirm,
   onCancel,
+  busy = false,
 }) {
   useEffect(() => {
     if (!open) return undefined;
@@ -64,6 +65,7 @@ export function ConfirmDialog({
           <button
             type="button"
             onClick={onCancel}
+            disabled={busy}
             className="px-4 py-2 rounded border border-[#E2E8F0] dark:border-[#30414D] text-sm font-medium text-[#263746] dark:text-[#F2F6F8] hover:bg-[#F5F7F8] dark:hover:bg-[#101820] transition-colors"
           >
             {cancelLabel}
@@ -71,13 +73,14 @@ export function ConfirmDialog({
           <button
             type="button"
             onClick={onConfirm}
+            disabled={busy}
             className={`px-4 py-2 rounded text-sm font-semibold text-white transition-colors ${
               destructive
                 ? 'bg-red-700 hover:bg-red-800 dark:bg-red-600 dark:hover:bg-red-700'
                 : 'bg-[#168C83] hover:bg-[#12716A] dark:bg-[#35B8A9] dark:text-[#101820] dark:hover:bg-[#2aa395]'
             }`}
           >
-            {confirmLabel}
+            {busy ? 'Please wait…' : confirmLabel}
           </button>
         </div>
       </div>

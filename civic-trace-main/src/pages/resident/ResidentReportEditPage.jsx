@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
-import { AlertCircle, CheckCircle2, Loader2 } from 'lucide-react';
+import { AlertCircle, CheckCircle2, ImagePlus, Loader2, Trash2 } from 'lucide-react';
 import { DashboardLayout } from '../../components/DashboardLayout.jsx';
 import { StatusBadge } from '../../components/StatusBadge.jsx';
 import { EmptyState } from '../../components/StateFeedback.jsx';
@@ -22,6 +22,9 @@ export function ResidentReportEditPage() {
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState(null);
   const [saved, setSaved] = useState(false);
+  const [photos, setPhotos] = useState([]);
+  const [photoError, setPhotoError] = useState(null);
+  const [photoBusy, setPhotoBusy] = useState(false);
 
   // Form state, prepopulated from backend data.
   const [title, setTitle] = useState('');
@@ -48,6 +51,7 @@ export function ResidentReportEditPage() {
     try {
       const data = await reportsApi.get(reportId, accessToken);
       setReport(data);
+      setPhotos(Array.isArray(data.photos) ? data.photos : []);
       setTitle(data.title || '');
       setDescription(data.description || '');
       setCategorySlug(data.categorySlug || '');
@@ -108,6 +112,52 @@ export function ResidentReportEditPage() {
     setLatitude(next ? String(next.lat) : '');
     setLongitude(next ? String(next.lng) : '');
   }, []);
+
+  const handlePhotoUpload = async (event) => {
+    const files = Array.from(event.target.files || []);
+    event.target.value = '';
+    if (!files.length) return;
+    setPhotoError(null);
+
+    const availableSlots = Math.max(0, 4 - photos.length);
+    if (availableSlots === 0) {
+      setPhotoError('A report can include up to 4 photos.');
+      return;
+    }
+    if (files.length > availableSlots) {
+      setPhotoError(`You can add ${availableSlots} more photo${availableSlots === 1 ? '' : 's'}.`);
+      return;
+    }
+
+    setPhotoBusy(true);
+    try {
+      let latestPhotos = photos;
+      for (const file of files) {
+        const formData = new FormData();
+        formData.append('image', file);
+        const created = await reportsApi.uploadPhotos(reportId, formData, accessToken);
+        latestPhotos = [...latestPhotos, created];
+        setPhotos(latestPhotos);
+      }
+    } catch (err) {
+      setPhotoError(err?.data?.image?.[0] || err?.data?.detail || err.message || 'Unable to upload photos.');
+    } finally {
+      setPhotoBusy(false);
+    }
+  };
+
+  const handlePhotoDelete = async (photoId) => {
+    setPhotoError(null);
+    setPhotoBusy(true);
+    try {
+      await reportsApi.deletePhoto(reportId, photoId, accessToken);
+      setPhotos((current) => current.filter((photo) => photo.id !== photoId));
+    } catch (err) {
+      setPhotoError(err?.data?.detail || err.message || 'Unable to remove the photo.');
+    } finally {
+      setPhotoBusy(false);
+    }
+  };
 
   const handleSave = async (e) => {
     e.preventDefault();
@@ -319,6 +369,70 @@ export function ResidentReportEditPage() {
                   disabled={!editable || saving}
                   className="w-full px-3.5 py-2.5 rounded border border-[#CBD5E1] dark:border-[#30414D] bg-[#F5F7F8] dark:bg-[#101820] text-sm text-[#102A43] dark:text-[#F2F6F8]"
                 />
+              </div>
+
+              <div className="space-y-3">
+                <div className="flex items-center justify-between gap-3">
+                  <div>
+                    <p className="block text-sm font-medium text-[#102A43] dark:text-[#F2F6F8]">
+                      Report photos
+                    </p>
+                    <p className="text-xs text-[#64748B] dark:text-[#A6B4BF]">
+                      Up to 4 JPEG, PNG, or WebP images. Maximum 5 MB each.
+                    </p>
+                  </div>
+                  {photos.length < 4 && (
+                    <label className="inline-flex cursor-pointer items-center gap-2 rounded border border-[#168C83] px-3 py-2 text-xs font-semibold text-[#168C83] hover:bg-[#168C83]/10 dark:border-[#35B8A9] dark:text-[#35B8A9]">
+                      <ImagePlus className="h-4 w-4" aria-hidden="true" />
+                      Add photos
+                      <input
+                        type="file"
+                        accept="image/jpeg,image/png,image/webp"
+                        multiple
+                        disabled={!editable || saving || photoBusy}
+                        onChange={handlePhotoUpload}
+                        className="sr-only"
+                      />
+                    </label>
+                  )}
+                </div>
+
+                {photoError && (
+                  <div role="alert" className="rounded border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700 dark:border-red-800 dark:bg-red-950/30 dark:text-red-300">
+                    {photoError}
+                  </div>
+                )}
+
+                {photos.length > 0 ? (
+                  <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+                    {photos.map((photo) => (
+                      <div key={photo.id} className="group relative overflow-hidden rounded-lg border border-[#DCE5EA] bg-[#F5F7F8] dark:border-[#30414D] dark:bg-[#101820]">
+                        <img
+                          src={photo.image_url}
+                          alt={photo.caption || 'Report evidence'}
+                          className="h-28 w-full object-cover"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => handlePhotoDelete(photo.id)}
+                          disabled={photoBusy || saving}
+                          aria-label="Remove photo"
+                          className="absolute right-2 top-2 flex h-8 w-8 items-center justify-center rounded-full bg-white/95 text-red-700 shadow disabled:opacity-50 dark:bg-[#192630]/95 dark:text-red-300"
+                        >
+                          {photoBusy ? (
+                            <Loader2 className="h-4 w-4 animate-spin" />
+                          ) : (
+                            <Trash2 className="h-4 w-4" aria-hidden="true" />
+                          )}
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="rounded-lg border border-dashed border-[#CBD5E1] px-4 py-6 text-center text-xs text-[#64748B] dark:border-[#30414D] dark:text-[#A6B4BF]">
+                    No photos are attached yet.
+                  </div>
+                )}
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
