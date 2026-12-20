@@ -5,10 +5,12 @@ import {
   Building2,
   ClipboardList,
   ShieldAlert,
+  Tag,
   Users,
 } from 'lucide-react';
 import { DashboardLayout } from '../../components/DashboardLayout.jsx';
 import { AnalyticsPanel } from '../../components/AnalyticsPanel.jsx';
+import { TriagePanel } from '../../components/TriagePanel.jsx';
 import { useAppState } from '../../context/AppStateContext.jsx';
 import { REPORT_STATUSES, STATUS_STYLES } from '../../utils/civicConstants.js';
 import { adminStatsApi } from '../../services/civicService.js';
@@ -149,6 +151,29 @@ export function AdminOverviewPage() {
         })}
       </section>
 
+      <section
+        aria-label="Category management shortcut"
+        className="bg-white dark:bg-[#192630] border border-[#E2E8F0] dark:border-[#30414D] rounded-lg p-4 flex flex-wrap items-center justify-between gap-3"
+      >
+        <p className="text-sm text-[#263746] dark:text-[#A6B4BF] inline-flex items-center gap-2">
+          <Tag
+            className="w-4 h-4 text-[#168C83] dark:text-[#35B8A9]"
+            aria-hidden="true"
+          />
+          <span>
+            Need a new issue category? Add categories, set SLA windows, and
+            manage lead agencies.
+          </span>
+        </p>
+        <Link
+          to="/admin/categories"
+          className="text-xs font-semibold text-[#168C83] dark:text-[#35B8A9] hover:underline inline-flex items-center gap-1"
+        >
+          <span>Add or manage categories</span>
+          <ArrowRight className="w-3.5 h-3.5" aria-hidden="true" />
+        </Link>
+      </section>
+
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
         {/* Pending Authority Approvals */}
         <section className="lg:col-span-7 bg-white dark:bg-[#192630] border border-[#E2E8F0] dark:border-[#30414D] rounded-lg p-5 space-y-4">
@@ -215,6 +240,8 @@ export function AdminOverviewPage() {
           </div>
         </section>
       </div>
+
+      <TriagePanel scope="admin" accessToken={accessToken} />
 
       <AnalyticsPanel scope="admin" accessToken={accessToken} />
     </DashboardLayout>

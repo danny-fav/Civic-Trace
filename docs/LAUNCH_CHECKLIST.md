@@ -1,4 +1,4 @@
-# CivicTrace Launch & Security Checklist (Phase 8)
+# CivicTrace Launch & Security Checklist (through Phase 10)
 
 Use this checklist before opening CivicTrace to the public and again for
 material changes. Pair it with [`docs/DEPLOYMENT.md`](./DEPLOYMENT.md).
@@ -19,10 +19,10 @@ Environment URLs (fill in):
 
 - [ ] Frontend lint passes (pure JS/JSX, zero TypeScript):
       `cd civic-trace-main && npm run lint`
-- [ ] Frontend unit tests pass: `npm test` (283 tests as of Phase 8)
+- [ ] Frontend unit tests pass: `npm test` (297 tests as of Phase 10)
 - [ ] Frontend production build succeeds: `npm run build`
 - [ ] Backend test suite passes: `cd backend && python manage.py test`
-      (524 tests as of Phase 8)
+      (556 tests as of Phase 10)
 - [ ] No pending model changes:
       `python manage.py makemigrations --check --dry-run`
 - [ ] No Django system check errors: `python manage.py check`
@@ -50,6 +50,10 @@ Environment URLs (fill in):
       reachable from the backend.
 - [ ] `SENTRY_DSN` / `VITE_SENTRY_DSN` are production projects, with
       `send_default_pii` effectively disabled (default in this codebase).
+- [ ] AI copilot is configured intentionally: `AI_ENABLED` is `False` unless
+      approved; if enabled, `AI_PROVIDER`/`AI_API_KEY` are set as secrets and
+      rollout starts with `AI_SHADOW_MODE=True` (deterministic triage works
+      with AI disabled).
 - [ ] `SUPERADMIN_EMAIL` / `SUPERADMIN_PASSWORD` were used only for first boot
       and removed from the environment afterward; the initial admin password
       was rotated and stored in the team password manager.
@@ -218,6 +222,17 @@ Environment URLs (fill in):
       non-hidden reports; admin-only endpoints reject other roles (401/403).
 - [ ] `/api/v1/admin/analytics/`, `/authority/analytics/`, and CSV exports
       enforce authentication/authorization and return 403/401 when unauthenticated.
+- [ ] Triage/AI endpoints enforce admin/authority scope (authority limited to
+      assigned organization, hidden reports excluded) and return 403/401 for
+      unauthorized roles. AI suggestions never apply automatically; shadow mode
+      is read-only, assist mode requires explicit human accept/reject, and AI
+      generation is throttled at 20/hour/user.
+- [ ] AI context privacy verified: only anonymised report fields (no reporter
+      identity, email, reference, or exact coordinates) are sent to a provider;
+      provider failures fall back to the heuristic provider with logging.
+- [ ] Deterministic triage backfill tested: `python manage.py refresh_triage --limit 50`
+      (and `python manage.py generate_ai_suggestions --limit 20 --dry-run` if AI
+      is enabled).
 - [ ] Production cookies have `Secure`; `SameSite`/`HttpOnly` verified in
       browser devtools; CSRF protection active on cookie-auth flows.
 - [ ] Django admin access limited to platform admins and protected at the

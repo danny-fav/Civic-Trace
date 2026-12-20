@@ -59,6 +59,66 @@ urlpatterns = [
         views.admin_analytics_export,
         name="admin_analytics_export",
     ),
+    # Phase 9: deterministic triage
+    path("admin/triage/", views.admin_triage_overview, name="admin_triage_overview"),
+    path(
+        "authority/triage/",
+        views.authority_triage_overview,
+        name="authority_triage_overview",
+    ),
+    path(
+        "admin/reports/<int:report_id>/triage/",
+        views.admin_report_triage,
+        name="admin_report_triage",
+    ),
+    path(
+        "authority/reports/<int:report_id>/triage/",
+        views.authority_report_triage,
+        name="authority_report_triage",
+    ),
+    path(
+        "admin/reports/<int:report_id>/triage/refresh/",
+        views.admin_report_triage_refresh,
+        name="admin_report_triage_refresh",
+    ),
+    path(
+        "authority/reports/<int:report_id>/triage/refresh/",
+        views.authority_report_triage_refresh,
+        name="authority_report_triage_refresh",
+    ),
+    path(
+        "admin/reports/<int:report_id>/triage/apply/",
+        views.admin_report_triage_apply,
+        name="admin_report_triage_apply",
+    ),
+    path(
+        "authority/reports/<int:report_id>/triage/apply/",
+        views.authority_report_triage_apply,
+        name="authority_report_triage_apply",
+    ),
+    # Phase 10: AI triage copilot
+    path("admin/ai/status/", views.admin_ai_status, name="admin_ai_status"),
+    path("authority/ai/status/", views.authority_ai_status, name="authority_ai_status"),
+    path(
+        "admin/reports/<int:report_id>/ai-suggestions/",
+        views.admin_report_ai_suggestions,
+        name="admin_report_ai_suggestions",
+    ),
+    path(
+        "authority/reports/<int:report_id>/ai-suggestions/",
+        views.authority_report_ai_suggestions,
+        name="authority_report_ai_suggestions",
+    ),
+    path(
+        "admin/reports/<int:report_id>/ai-suggestions/<int:suggestion_id>/decision/",
+        views.admin_report_ai_suggestion_decision,
+        name="admin_report_ai_suggestion_decision",
+    ),
+    path(
+        "authority/reports/<int:report_id>/ai-suggestions/<int:suggestion_id>/decision/",
+        views.authority_report_ai_suggestion_decision,
+        name="authority_report_ai_suggestion_decision",
+    ),
     path("admin/reports/flags/", views.admin_report_flags_list, name="admin_report_flags_list"),
     path("admin/reports/flags/<int:flag_id>/", views.admin_report_flag_decision, name="admin_report_flag_decision"),
     path("admin/reports/moderation-history/", views.admin_report_moderation_history, name="admin_report_moderation_history"),

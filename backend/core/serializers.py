@@ -32,7 +32,7 @@ from core.models import (
     UserStatusHistory,
 )
 from core.civic_constants import SUPPORTED_STATES, validate_state_and_lga
-from core.models import REPORT_FLAG_REASON_CHOICES, REPORT_FLAG_STATUS_DISMISSED, REPORT_FLAG_STATUS_RESOLVED, REPORT_STATUS_CHOICES
+from core.models import REPORT_FLAG_REASON_CHOICES, REPORT_FLAG_STATUS_DISMISSED, REPORT_FLAG_STATUS_RESOLVED, REPORT_PRIORITY_CHOICES, REPORT_STATUS_CHOICES
 
 User = get_user_model()
 
@@ -766,10 +766,17 @@ class ReportPhotoUploadSerializer(serializers.Serializer):
         image_file = validated_data["image"]
         caption = validated_data.get("caption", "")
 
-        # Write the image to storage first and capture the stored path.
-        # This lets us delete the exact file if database persistence fails.
+        instance = ReportPhoto(
+            report=report,
+            caption=caption,
+        )
+        # Generate the upload_to path explicitly so the stored file follows
+        # report_photos/%Y/%m/%d/ and can be cleaned up if persistence fails.
         storage = default_storage
-        stored_name = storage.save(image_file.name, image_file)
+        filename = instance.image.field.generate_filename(
+            instance, image_file.name
+        ).replace("\\", "/")
+        stored_name = storage.save(filename, image_file)
 
         try:
             photo = ReportPhoto.objects.create(
@@ -839,7 +846,9 @@ class ReportResolutionPhotoUploadSerializer(serializers.Serializer):
         )
         # Generate the upload_to path explicitly so the stored file is
         # cleaned up if database persistence fails.
-        filename = instance.image.field.generate_filename(instance, image_file.name)
+        filename = instance.image.field.generate_filename(
+            instance, image_file.name
+        ).replace("\\", "/")
         stored_name = default_storage.save(filename, image_file)
         instance.image = stored_name
 
@@ -1751,6 +1760,60 @@ class AdminUserOrganizationUpdateSerializer(serializers.Serializer):
 
     def validate(self, attrs):
         extra = set(self.initial_data.keys()) - {"organization"}
+        if extra:
+            raise serializers.ValidationError(
+                {
+                    "non_field_errors": [
+                        "Unsupported field(s): " + ", ".join(sorted(extra)) + "."
+                    ]
+                }
+            )
+        return attrs
+
+
+# ---------------------------------------------------------------------------
+# Phase 9/10: Triage and AI review serializers
+# ---------------------------------------------------------------------------
+
+
+class TriageApplySerializer(serializers.Serializer):
+    """Accept or override a triage priority suggestion."""
+
+    decision = serializers.ChoiceField(
+        choices=["accept", "override"], default="accept"
+    )
+    priority = serializers.ChoiceField(
+        choices=[choice[0] for choice in REPORT_PRIORITY_CHOICES],
+        required=False,
+    )
+    note = serializers.CharField(max_length=255, required=False, allow_blank=True)
+
+    def validate(self, attrs):
+        extra = set(self.initial_data.keys()) - {"decision", "priority", "note"}
+        if extra:
+            raise serializers.ValidationError(
+                {
+                    "non_field_errors": [
+                        "Unsupported field(s): " + ", ".join(sorted(extra)) + "."
+                    ]
+                }
+            )
+        decision = attrs.get("decision", "accept")
+        if decision == "override" and not attrs.get("priority"):
+            raise serializers.ValidationError(
+                {"priority": ["Priority is required when overriding."]}
+            )
+        return attrs
+
+
+class AIReviewDecisionSerializer(serializers.Serializer):
+    """Accept or reject an AI suggestion."""
+
+    decision = serializers.ChoiceField(choices=["accept", "reject"])
+    note = serializers.CharField(max_length=255, required=False, allow_blank=True)
+
+    def validate(self, attrs):
+        extra = set(self.initial_data.keys()) - {"decision", "note"}
         if extra:
             raise serializers.ValidationError(
                 {

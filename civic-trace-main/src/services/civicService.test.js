@@ -1890,3 +1890,58 @@ test('analyticsApi.adminExportCsv surfaces errors with status', async () => {
   );
   assert.equal(calls[0].url, '/api/v1/admin/analytics/export/');
 });
+
+test('triageApi overview methods build scoped paths with params', async () => {
+  const { triageApi } = await import('./civicService.js');
+  await triageApi.adminOverview({ limit: 5 }, 'tok');
+  assert.equal(calls[0].url, '/api/v1/admin/triage/?limit=5');
+  assert.equal(calls[0].options.method, 'GET');
+  assert.equal(calls[0].options.headers.Authorization, 'Bearer tok');
+
+  await triageApi.authorityOverview({}, 'tok');
+  assert.equal(calls[1].url, '/api/v1/authority/triage/');
+});
+
+test('triageApi report methods hit admin and authority routes', async () => {
+  const { triageApi } = await import('./civicService.js');
+  await triageApi.adminReport(7, 'tok');
+  assert.equal(calls[0].url, '/api/v1/admin/reports/7/triage/');
+  await triageApi.authorityReport(7, 'tok');
+  assert.equal(calls[1].url, '/api/v1/authority/reports/7/triage/');
+  await triageApi.adminRefresh(7, 'tok');
+  assert.equal(calls[2].url, '/api/v1/admin/reports/7/triage/refresh/');
+  assert.equal(calls[2].options.method, 'POST');
+  await triageApi.authorityRefresh(7, 'tok');
+  assert.equal(calls[3].url, '/api/v1/authority/reports/7/triage/refresh/');
+
+  await triageApi.adminApply(7, { decision: 'accept' }, 'tok');
+  assert.equal(calls[4].url, '/api/v1/admin/reports/7/triage/apply/');
+  assert.equal(calls[4].options.method, 'POST');
+  assert.equal(calls[4].options.body, JSON.stringify({ decision: 'accept' }));
+  await triageApi.authorityApply(7, { decision: 'override', priority: 'High' }, 'tok');
+  assert.equal(calls[5].url, '/api/v1/authority/reports/7/triage/apply/');
+});
+
+test('aiApi exposes status, suggestion, generation and decision routes', async () => {
+  const { aiApi } = await import('./civicService.js');
+  await aiApi.adminStatus('tok');
+  assert.equal(calls[0].url, '/api/v1/admin/ai/status/');
+  await aiApi.authorityStatus('tok');
+  assert.equal(calls[1].url, '/api/v1/authority/ai/status/');
+  await aiApi.adminSuggestions(9, 'tok');
+  assert.equal(calls[2].url, '/api/v1/admin/reports/9/ai-suggestions/');
+  await aiApi.authoritySuggestions(9, 'tok');
+  assert.equal(calls[3].url, '/api/v1/authority/reports/9/ai-suggestions/');
+  await aiApi.adminGenerate(9, 'tok');
+  assert.equal(calls[4].url, '/api/v1/admin/reports/9/ai-suggestions/');
+  assert.equal(calls[4].options.method, 'POST');
+  await aiApi.authorityGenerate(9, 'tok');
+  assert.equal(calls[5].url, '/api/v1/authority/reports/9/ai-suggestions/');
+  await aiApi.adminDecide(9, 12, { decision: 'accept', note: 'Looks right' }, 'tok');
+  assert.equal(calls[6].url, '/api/v1/admin/reports/9/ai-suggestions/12/decision/');
+  assert.equal(calls[6].options.method, 'POST');
+  assert.equal(calls[6].options.body, JSON.stringify({ decision: 'accept', note: 'Looks right' }));
+  await aiApi.authorityDecide(9, 12, { decision: 'reject' }, 'tok');
+  assert.equal(calls[7].url, '/api/v1/authority/reports/9/ai-suggestions/12/decision/');
+  assert.equal(calls[7].options.body, JSON.stringify({ decision: 'reject' }));
+});

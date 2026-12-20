@@ -14,6 +14,11 @@ import { DashboardLayout } from '../../components/DashboardLayout.jsx';
 import { useAppState } from '../../context/AppStateContext.jsx';
 import { categoriesApi } from '../../services/civicService.js';
 import { mapCategoryFromApi } from '../../utils/reportApiMapping.js';
+import {
+  buildCategoryCreatePayload,
+  categoryErrorMessage,
+  validateCategoryInput,
+} from '../../utils/categories.js';
 import { EmptyState, ErrorBanner } from '../../components/StateFeedback.jsx';
 
 function extractErrorMessage(err, fallback) {
@@ -40,6 +45,7 @@ export function AdminCategoriesPage() {
   const [slaHours, setSlaHours] = useState('48');
   const [leadAgency, setLeadAgency] = useState('');
   const [formError, setFormError] = useState('');
+  const [formSuccess, setFormSuccess] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
   // Inline edit state.
@@ -84,46 +90,40 @@ export function AdminCategoriesPage() {
   const handleAdd = async (e) => {
     e.preventDefault();
     setFormError('');
+    setFormSuccess('');
 
-    const cleanLabel = label.trim();
-    const cleanDescription = description.trim();
-    const cleanLeadAgency = leadAgency.trim();
-    const sla = Number(slaHours);
-
-    if (cleanLabel.length < 3) {
-      setFormError('Enter a category name of at least 3 characters.');
-      return;
-    }
-    if (cleanDescription.length < 10) {
-      setFormError('Enter a brief scope description (at least 10 characters).');
-      return;
-    }
-    if (!Number.isInteger(sla) || sla < 6 || sla > 720) {
-      setFormError('SLA must be an integer between 6 and 720 hours.');
+    const validationError = validateCategoryInput({
+      name: label,
+      description,
+      slaHours,
+    });
+    if (validationError) {
+      setFormError(validationError);
       return;
     }
 
     setSubmitting(true);
     try {
-      const payload = {
-        name: cleanLabel,
-        slug: cleanLabel.toLowerCase().replace(/[^a-z0-9]+/g, '-'),
-        description: cleanDescription,
-        sla_hours: sla,
-        is_active: true,
-        lead_agency: cleanLeadAgency,
-      };
+      const payload = buildCategoryCreatePayload({
+        name: label,
+        description,
+        slaHours,
+        leadAgency,
+      });
       const created = await categoriesApi.create(payload, accessToken);
       const mapped = mapCategoryFromApi(created);
       setCategories((prev) =>
-        [...prev, mapped].sort((a, b) => a.name.localeCompare(b.name))
+        [...prev.filter((item) => item.id !== mapped.id), mapped].sort((a, b) =>
+          a.name.localeCompare(b.name)
+        )
       );
       setLabel('');
       setDescription('');
       setSlaHours('48');
       setLeadAgency('');
+      setFormSuccess(`Added "${mapped.name}". Residents can now select it when submitting reports.`);
     } catch (err) {
-      setFormError(extractErrorMessage(err, 'Unable to create category.'));
+      setFormError(categoryErrorMessage(err, 'Unable to create category.'));
     } finally {
       setSubmitting(false);
     }
@@ -511,7 +511,11 @@ export function AdminCategoriesPage() {
                 id="cat-name"
                 type="text"
                 value={label}
-                onChange={(e) => setLabel(e.target.value)}
+                onChange={(e) => {
+                  setLabel(e.target.value);
+                  if (formError) setFormError('');
+                  if (formSuccess) setFormSuccess('');
+                }}
                 placeholder="e.g. Pedestrian bridges"
                 disabled={submitting}
                 className="w-full px-3 py-2 rounded border border-[#CBD5E1] dark:border-[#30414D] bg-[#F5F7F8] dark:bg-[#101820] text-sm text-[#102A43] dark:text-[#F2F6F8] disabled:opacity-50"
@@ -529,7 +533,10 @@ export function AdminCategoriesPage() {
                 id="cat-desc"
                 rows={2}
                 value={description}
-                onChange={(e) => setDescription(e.target.value)}
+                onChange={(e) => {
+                  setDescription(e.target.value);
+                  if (formError) setFormError('');
+                }}
                 placeholder="Describe issues covered under this category..."
                 disabled={submitting}
                 className="w-full px-3 py-2 rounded border border-[#CBD5E1] dark:border-[#30414D] bg-[#F5F7F8] dark:bg-[#101820] text-sm text-[#102A43] dark:text-[#F2F6F8] disabled:opacity-50"
@@ -550,7 +557,10 @@ export function AdminCategoriesPage() {
                   min="6"
                   max="720"
                   value={slaHours}
-                  onChange={(e) => setSlaHours(e.target.value)}
+                  onChange={(e) => {
+                    setSlaHours(e.target.value);
+                    if (formError) setFormError('');
+                  }}
                   disabled={submitting}
                   className="w-full px-3 py-2 rounded border border-[#CBD5E1] dark:border-[#30414D] bg-[#F5F7F8] dark:bg-[#101820] text-sm text-[#102A43] dark:text-[#F2F6F8] disabled:opacity-50"
                 />
@@ -575,9 +585,18 @@ export function AdminCategoriesPage() {
             </div>
 
             {formError && (
-              <p className="text-xs text-red-700 dark:text-red-300 flex items-center gap-1">
-                <AlertCircle className="w-3.5 h-3.5" aria-hidden="true" />
+              <p role="alert" className="text-xs text-red-700 dark:text-red-300 flex items-center gap-1">
+                <AlertCircle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
                 {formError}
+              </p>
+            )}
+            {formSuccess && (
+              <p
+                role="status"
+                className="text-xs text-emerald-700 dark:text-emerald-300 flex items-start gap-1 leading-relaxed"
+              >
+                <Check className="w-3.5 h-3.5 shrink-0 mt-0.5" aria-hidden="true" />
+                <span>{formSuccess}</span>
               </p>
             )}
 
