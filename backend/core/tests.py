@@ -10661,3 +10661,75 @@ class ProductionHardeningPhase8Tests(TestCase):
         self.assertEqual(payload["db_conn_max_age"], 600)
         self.assertEqual(payload["db_options"], {"sslmode": "require"})
         self.assertEqual(payload["version"], "8.0.0-test")
+
+
+@override_settings(
+    STORAGES={
+        "default": {"BACKEND": "django.core.files.storage.FileSystemStorage"},
+        "staticfiles": {
+            "BACKEND": "django.contrib.staticfiles.storage.StaticFilesStorage"
+        },
+    }
+)
+class CategoryAdminTests(TestCase):
+    """Django admin registration and CRUD tests for issue categories."""
+
+    def setUp(self):
+        self.admin_user = User.objects.create_superuser(
+            email="category-admin@example.com",
+            password="AdminPass123!",
+        )
+        self.client.force_login(self.admin_user)
+
+    def test_category_is_registered_in_admin_index(self):
+        response = self.client.get(reverse("admin:index"))
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "/admin/core/category/")
+
+    def test_admin_can_add_and_edit_category(self):
+        add_url = reverse("admin:core_category_add")
+        self.assertEqual(self.client.get(add_url).status_code, 200)
+
+        add_response = self.client.post(
+            add_url,
+            {
+                "name": "Street Lighting",
+                "slug": "street-lighting",
+                "description": "Broken or missing public street lights.",
+                "sla_hours": 72,
+                "lead_agency": "State Public Works",
+                "is_active": "on",
+            },
+        )
+        self.assertEqual(add_response.status_code, 302)
+
+        category = Category.objects.get(name="Street Lighting")
+        self.assertEqual(category.slug, "street-lighting")
+        self.assertEqual(category.sla_hours, 72)
+        self.assertTrue(category.is_active)
+
+        change_url = reverse("admin:core_category_change", args=[category.pk])
+        self.assertEqual(self.client.get(change_url).status_code, 200)
+
+        change_response = self.client.post(
+            change_url,
+            {
+                "name": "Public Street Lighting",
+                "slug": "public-street-lighting",
+                "description": "Faulty, damaged, or absent street lights.",
+                "sla_hours": 48,
+                "lead_agency": "Local Council Works",
+                "is_active": "",
+            },
+        )
+        self.assertEqual(change_response.status_code, 302)
+
+        category.refresh_from_db()
+        self.assertEqual(category.name, "Public Street Lighting")
+        self.assertEqual(category.slug, "public-street-lighting")
+        self.assertEqual(
+            category.description, "Faulty, damaged, or absent street lights."
+        )
+        self.assertEqual(category.sla_hours, 48)
+        self.assertEqual(category.lead_agency, "Local Council Works")
+        self.assertFalse(category.is_active)

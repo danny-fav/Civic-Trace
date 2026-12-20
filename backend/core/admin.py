@@ -4,7 +4,16 @@ from django.contrib import admin, messages
 from django.contrib.auth.admin import UserAdmin as BaseUserAdmin
 from django.db import transaction
 
-from .models import Organization, OrganizationClaimRequest, PasswordResetToken, User, UserOrganizationHistory, UserRoleHistory, UserStatusHistory
+from .models import (
+    Category,
+    Organization,
+    OrganizationClaimRequest,
+    PasswordResetToken,
+    User,
+    UserOrganizationHistory,
+    UserRoleHistory,
+    UserStatusHistory,
+)
 
 
 def deactivate_selected_users(modeladmin, request, queryset):
@@ -143,6 +152,25 @@ class UserAdmin(BaseUserAdmin):
             },
         ),
     )
+
+
+@admin.register(Category)
+class CategoryAdmin(admin.ModelAdmin):
+    """Admin configuration for issue categories."""
+
+    list_display = (
+        "name",
+        "slug",
+        "lead_agency",
+        "sla_hours",
+        "is_active",
+        "updated_at",
+    )
+    list_filter = ("is_active",)
+    search_fields = ("name", "slug", "lead_agency")
+    ordering = ("name",)
+    prepopulated_fields = {"slug": ("name",)}
+    readonly_fields = ("created_at", "updated_at")
 
 
 @admin.register(Organization)
