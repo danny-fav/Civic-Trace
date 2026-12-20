@@ -3,6 +3,7 @@ import { BrowserRouter, Route, Routes, useLocation } from 'react-router-dom';
 import { ThemeProvider } from './context/ThemeContext.jsx';
 import { AppStateProvider, useAppState } from './context/AppStateContext.jsx';
 import { PublicLayout } from './components/PublicLayout.jsx';
+import { CivicAssistant } from './components/CivicAssistant.jsx';
 import { ProtectedRoute, AuthRoute } from './components/ProtectedRoute.jsx';
 import { USER_ROLES } from './utils/civicConstants.js';
 
@@ -331,6 +332,7 @@ function AppRoutes() {
               />
             </Routes>
           )}
+          <CivicAssistant />
         </BrowserRouter>
       );
 }
