@@ -15,8 +15,18 @@ import { ReportCard } from '../../components/ReportCard.jsx';
 import { SafeImage } from '../../components/SafeImage.jsx';
 import { StatusBadge } from '../../components/StatusBadge.jsx';
 import { LoadingSkeleton, ErrorBanner } from '../../components/StateFeedback.jsx';
+import { buildPageSeo } from '../../utils/seo.js';
+import { useDocumentSeo } from '../../hooks/useDocumentSeo.js';
+
+const HOME_SEO = buildPageSeo({
+  title: 'CivicTrace — Your community. Your voice. Visible change.',
+  description:
+    'Report community and infrastructure problems across Nigeria, support existing reports, and track transparent authority progress.',
+  path: '/',
+});
 
 export function HomePage() {
+  useDocumentSeo(HOME_SEO);
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedCategory, setSelectedCategory] = useState('');
   const [categories, setCategories] = useState([]);

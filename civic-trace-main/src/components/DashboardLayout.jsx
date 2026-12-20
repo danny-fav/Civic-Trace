@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Link, NavLink, useNavigate } from 'react-router-dom';
 import {
   Activity,
@@ -23,6 +23,7 @@ import {
 import { useTheme } from '../context/ThemeContext.jsx';
 import { useAppState } from '../context/AppStateContext.jsx';
 import { USER_ROLES } from '../utils/civicConstants.js';
+import { OfflineBanner } from './OfflineBanner.jsx';
 
 /**
  * DashboardLayout renders the sidebar/header shell for authenticated
@@ -44,6 +45,15 @@ export function DashboardLayout({ roleScope, title, subtitle, children }) {
   const [quickSearch, setQuickSearch] = useState('');
   const navigate = useNavigate();
 
+  useEffect(() => {
+    if (!sidebarOpen) return undefined;
+    const handleKeyDown = (event) => {
+      if (event.key === 'Escape') setSidebarOpen(false);
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [sidebarOpen]);
+
   const navConfig = {
     resident: [
       { to: '/dashboard', label: 'Dashboard', icon: LayoutDashboard, end: true },
@@ -55,6 +65,11 @@ export function DashboardLayout({ roleScope, title, subtitle, children }) {
         icon: Bell,
         badge: unreadCount > 0 ? unreadCount : null,
       },
+      {
+        to: '/onboarding/organization',
+        label: 'Organization access',
+        icon: Building2,
+      },
       { to: '/dashboard/profile', label: 'Profile', icon: User },
     ],
     authority: [
@@ -62,6 +77,11 @@ export function DashboardLayout({ roleScope, title, subtitle, children }) {
       { to: '/authority/reports', label: 'Report queue', icon: ClipboardList },
       { to: '/reports', label: 'Public reports', icon: Compass },
       { to: '/authority/activity', label: 'Activity', icon: Activity },
+      {
+        to: '/onboarding/organization',
+        label: 'Organization access',
+        icon: Building2,
+      },
       { to: '/authority/profile', label: 'Account profile', icon: User },
     ],
     admin: [
@@ -194,6 +214,12 @@ export function DashboardLayout({ roleScope, title, subtitle, children }) {
 
   return (
     <div className="min-h-screen bg-[#F5F7F8] dark:bg-[#101820] text-[#102A43] dark:text-[#F2F6F8]">
+      <a
+        href="#main-content"
+        className="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:z-[60] focus:px-4 focus:py-2 focus:rounded focus:bg-[#168C83] focus:text-white dark:focus:bg-[#35B8A9] dark:focus:text-[#101820] focus:text-sm focus:font-semibold focus:shadow-lg"
+      >
+        Skip to main content
+      </a>
       {/* Desktop Sidebar */}
       <aside className="hidden lg:block fixed inset-y-0 left-0 w-64 z-30">
         {renderSidebarContent()}
@@ -204,9 +230,15 @@ export function DashboardLayout({ roleScope, title, subtitle, children }) {
         <div className="lg:hidden fixed inset-0 z-50 flex">
           <div
             className="fixed inset-0 bg-[#102A43]/50 dark:bg-black/60"
+            aria-hidden="true"
             onClick={() => setSidebarOpen(false)}
           />
-          <aside className="relative w-72 max-w-[85vw] h-full z-10">
+          <aside
+            role="dialog"
+            aria-modal="true"
+            aria-label="Workspace navigation"
+            className="relative w-72 max-w-[85vw] h-full z-10"
+          >
             {renderSidebarContent()}
           </aside>
         </div>
@@ -267,7 +299,13 @@ export function DashboardLayout({ roleScope, title, subtitle, children }) {
           </div>
         </header>
 
-        <main className="flex-1 px-4 sm:px-6 lg:px-8 py-6 sm:py-8 max-w-7xl w-full mx-auto space-y-6">
+        <OfflineBanner />
+
+        <main
+          id="main-content"
+          tabIndex={-1}
+          className="flex-1 px-4 sm:px-6 lg:px-8 py-6 sm:py-8 max-w-7xl w-full mx-auto space-y-6 focus:outline-none"
+        >
           {(title || subtitle) && (
             <div className="pb-4 border-b border-[#E2E8F0] dark:border-[#30414D]">
               {title && (

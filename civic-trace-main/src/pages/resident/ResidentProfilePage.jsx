@@ -1,5 +1,6 @@
 import { useState, useCallback } from 'react';
 import { DashboardLayout } from '../../components/DashboardLayout.jsx';
+import { ChangePasswordSection } from '../../components/ChangePasswordSection.jsx';
 import { useAppState } from '../../context/AppStateContext.jsx';
 import { NIGERIAN_STATES } from '../../utils/civicConstants.js';
 import { ErrorBanner } from '../../components/StateFeedback.jsx';
@@ -178,6 +179,8 @@ export function ResidentProfilePage() {
             </button>
           </div>
         </form>
+
+        <ChangePasswordSection />
       </div>
     </DashboardLayout>
   );

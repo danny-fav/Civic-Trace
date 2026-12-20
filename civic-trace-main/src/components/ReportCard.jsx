@@ -3,7 +3,14 @@ import { ArrowRight, MapPin, ThumbsUp } from 'lucide-react';
 import { SafeImage } from './SafeImage.jsx';
 import { StatusBadge } from './StatusBadge.jsx';
 
-export function ReportCard({ report, onToggleSupport, showImage = true, compact = false }) {
+export function ReportCard({
+  report,
+  onToggleSupport,
+  onLocate,
+  active = false,
+  showImage = true,
+  compact = false,
+}) {
   const supportDisabled = !onToggleSupport;
 
   const formattedDate = new Date(report.createdAt).toLocaleDateString('en-NG', {
@@ -16,7 +23,14 @@ export function ReportCard({ report, onToggleSupport, showImage = true, compact 
     report.resolutionEvidence?.[0]?.url || report.photos?.[0]?.url || '';
 
   return (
-    <article className="bg-white dark:bg-[#192630] border border-[#E2E8F0] dark:border-[#30414D] hover:border-[#CBD5E1] dark:hover:border-[#475E6E] rounded-lg overflow-hidden flex flex-col justify-between transition-colors">
+    <article
+      aria-current={active ? 'true' : undefined}
+      className={`bg-white dark:bg-[#192630] border rounded-lg overflow-hidden flex flex-col justify-between transition-colors ${
+        active
+          ? 'border-[#168C83] dark:border-[#35B8A9] ring-2 ring-[#168C83]/30 dark:ring-[#35B8A9]/30'
+          : 'border-[#E2E8F0] dark:border-[#30414D] hover:border-[#CBD5E1] dark:hover:border-[#475E6E]'
+      }`}
+    >
       <div>
         {showImage && (
           <Link to={`/reports/${report.id}`} className="block relative h-44 w-full overflow-hidden">
@@ -69,7 +83,7 @@ export function ReportCard({ report, onToggleSupport, showImage = true, compact 
         </div>
       </div>
 
-      <div className="px-5 py-3 border-t border-[#E2E8F0] dark:border-[#30414D] bg-[#F5F7F8]/60 dark:bg-[#101820]/50 flex items-center justify-between gap-3">
+      <div className="px-5 py-3 border-t border-[#E2E8F0] dark:border-[#30414D] bg-[#F5F7F8]/60 dark:bg-[#101820]/50 flex flex-wrap items-center justify-between gap-2">
         <button
           type="button"
           onClick={() => onToggleSupport?.(report.id)}
@@ -89,13 +103,26 @@ export function ReportCard({ report, onToggleSupport, showImage = true, compact 
           <span>{report.supportedByMe ? 'Supported' : 'Support'}</span>
         </button>
 
-        <Link
-          to={`/reports/${report.id}`}
-          className="inline-flex items-center gap-1 text-xs font-semibold text-[#168C83] dark:text-[#35B8A9] hover:underline whitespace-nowrap"
-        >
-          <span>View details</span>
-          <ArrowRight className="w-3.5 h-3.5" aria-hidden="true" />
-        </Link>
+        <div className="flex items-center gap-2">
+          {onLocate && (
+            <button
+              type="button"
+              onClick={() => onLocate(report)}
+              aria-label={`Show ${report.title} on the map`}
+              className="inline-flex items-center gap-1 px-2 py-1 rounded border border-[#CBD5E1] dark:border-[#30414D] text-xs font-medium text-[#168C83] dark:text-[#35B8A9] hover:border-[#168C83] dark:hover:border-[#35B8A9]"
+            >
+              <MapPin className="w-3 h-3" aria-hidden="true" />
+              <span>Map</span>
+            </button>
+          )}
+          <Link
+            to={`/reports/${report.id}`}
+            className="inline-flex items-center gap-1 text-xs font-semibold text-[#168C83] dark:text-[#35B8A9] hover:underline whitespace-nowrap"
+          >
+            <span>View details</span>
+            <ArrowRight className="w-3.5 h-3.5" aria-hidden="true" />
+          </Link>
+        </div>
       </div>
     </article>
   );

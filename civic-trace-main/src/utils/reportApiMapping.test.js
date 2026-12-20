@@ -2,11 +2,15 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   mapReportFromApi,
+  mapReportMarkerFromApi,
   mapReportDetailFromApi,
   mapPhotoFromApi,
   mapCommentFromApi,
   mapCategoryFromApi,
   mapReportFlagFromApi,
+  mapModerationEventFromApi,
+  mapTimelineEntryFromApi,
+  mapOrganizationFromApi,
   buildReportCreatePayload,
   buildPhotoFormData,
   buildReportListParams,
@@ -100,6 +104,128 @@ test('mapReportFromApi handles null coordinates', () => {
   const report = { ...sampleApiReport, latitude: null, longitude: null };
   const mapped = mapReportFromApi(report);
   assert.equal(mapped.coordinates, null);
+});
+
+test('mapReportFromApi maps SLA hours and updated_at', () => {
+  const mapped = mapReportFromApi({
+    ...sampleApiReport,
+    category_sla_hours: 48,
+    updated_at: '2025-01-16T08:00:00Z',
+  });
+  assert.equal(mapped.slaHours, 48);
+  assert.equal(mapped.updatedAt, '2025-01-16T08:00:00Z');
+});
+
+test('mapReportFromApi defaults missing SLA hours to null', () => {
+  const mapped = mapReportFromApi(sampleApiReport);
+  assert.equal(mapped.slaHours, null);
+  assert.equal(mapped.updatedAt, null);
+});
+
+test('mapReportDetailFromApi maps SLA, resolution evidence, and status history', () => {
+  const mapped = mapReportDetailFromApi(
+    {
+      ...sampleApiDetail,
+      category_sla_hours: 72,
+      resolution_photos: [
+        {
+          id: 12,
+          image_url: 'http://localhost:8000/media/resolution_photos/2025/01/17/fix.jpg',
+          caption: 'Pothole repaired',
+          uploaded_at: '2025-01-17T09:00:00Z',
+        },
+      ],
+      status_history: [
+        {
+          previous_status: 'In Progress',
+          new_status: 'Resolved',
+          reason: 'Pothole filled.',
+          changed_at: '2025-01-17T08:30:00Z',
+          actor_label: 'Authority staff',
+        },
+      ],
+    },
+    42,
+  );
+
+  assert.equal(mapped.slaHours, 72);
+  assert.equal(mapped.resolutionPhotos.length, 1);
+  assert.equal(mapped.resolutionPhotos[0].id, 12);
+  assert.equal(mapped.resolutionPhotos[0].url, 'http://localhost:8000/media/resolution_photos/2025/01/17/fix.jpg');
+  assert.equal(mapped.resolutionPhotos[0].caption, 'Pothole repaired');
+  assert.equal(mapped.resolutionPhotos[0].uploadedAt, '2025-01-17T09:00:00Z');
+  assert.equal(mapped.statusHistory.length, 1);
+  assert.deepEqual(mapped.statusHistory[0], {
+    previousStatus: 'In Progress',
+    newStatus: 'Resolved',
+    reason: 'Pothole filled.',
+    changedAt: '2025-01-17T08:30:00Z',
+    actorLabel: 'Authority staff',
+  });
+});
+
+test('mapReportDetailFromApi defaults missing resolution evidence and history to arrays', () => {
+  const mapped = mapReportDetailFromApi(sampleApiDetail, 42);
+  assert.deepEqual(mapped.resolutionPhotos, []);
+  assert.deepEqual(mapped.statusHistory, []);
+});
+
+test('mapTimelineEntryFromApi provides safe defaults', () => {
+  const mapped = mapTimelineEntryFromApi({
+    previous_status: 'Submitted',
+    new_status: 'Under Review',
+    reason: null,
+    changed_at: '2025-01-16T08:00:00Z',
+  });
+  assert.equal(mapped.reason, '');
+  assert.equal(mapped.actorLabel, 'System');
+});
+
+test('mapOrganizationFromApi maps authority profile organization details', () => {
+  const mapped = mapOrganizationFromApi({
+    id: 3,
+    name: 'Lagos State Public Works Corporation',
+    code: 'LSPWC',
+    state: 'Lagos State',
+    sectors: ['Roads', 'Drainage'],
+    approval_status: 'approved',
+    contact_email: 'desk@lspwc.gov.ng',
+    contact_phone: '+2348000000000',
+    headquarters: 'Ikeja',
+    submitted_at: '2025-01-01T00:00:00Z',
+    created_at: '2025-01-02T00:00:00Z',
+    updated_at: '2025-01-03T00:00:00Z',
+    authority_count: 4,
+  });
+  assert.equal(mapped.name, 'Lagos State Public Works Corporation');
+  assert.equal(mapped.code, 'LSPWC');
+  assert.equal(mapped.state, 'Lagos State');
+  assert.deepEqual(mapped.sectors, ['Roads', 'Drainage']);
+  assert.equal(mapped.approvalStatus, 'approved');
+  assert.equal(mapped.contactEmail, 'desk@lspwc.gov.ng');
+  assert.equal(mapped.contactPhone, '+2348000000000');
+  assert.equal(mapped.headquarters, 'Ikeja');
+  assert.equal(mapped.authorityCount, 4);
+});
+
+test('mapOrganizationFromApi handles null fields and sectors', () => {
+  const mapped = mapOrganizationFromApi({
+    id: 3,
+    name: 'Org',
+    code: 'ORG',
+    state: null,
+    sectors: null,
+    approval_status: null,
+    contact_email: null,
+    contact_phone: null,
+    headquarters: null,
+    authority_count: 0,
+  });
+  assert.equal(mapped.state, '');
+  assert.deepEqual(mapped.sectors, []);
+  assert.equal(mapped.approvalStatus, 'pending');
+  assert.equal(mapped.contactEmail, '');
+  assert.equal(mapped.authorityCount, 0);
 });
 
 test('mapReportFromApi handles null latitude only', () => {
@@ -539,20 +665,164 @@ test('mapCommentFromApi defaults author to Resident when missing', () => {
 
 const sampleApiFlag = {
   id: 11,
+  report_id: 42,
   reference: 'CT-2026-0001',
+  report_title: 'Pothole on Main Street',
+  report_is_hidden: false,
   reason: 'spam',
+  status: 'pending',
+  resolution_note: '',
+  resolved_at: null,
+  resolved_by_label: null,
   created_at: '2026-01-15T10:30:00Z',
 };
 
 test('mapReportFlagFromApi maps all backend fields', () => {
   const mapped = mapReportFlagFromApi(sampleApiFlag);
   assert.equal(mapped.id, 11);
+  assert.equal(mapped.reportId, 42);
   assert.equal(mapped.reference, 'CT-2026-0001');
+  assert.equal(mapped.reportTitle, 'Pothole on Main Street');
+  assert.equal(mapped.reportIsHidden, false);
   assert.equal(mapped.reason, 'spam');
+  assert.equal(mapped.status, 'pending');
+  assert.equal(mapped.resolutionNote, '');
+  assert.equal(mapped.resolvedAt, null);
+  assert.equal(mapped.resolvedByLabel, null);
   assert.equal(mapped.createdAt, '2026-01-15T10:30:00Z');
+});
+
+test('mapReportFlagFromApi maps resolved moderation metadata', () => {
+  const mapped = mapReportFlagFromApi({
+    ...sampleApiFlag,
+    status: 'resolved',
+    report_is_hidden: true,
+    resolution_note: 'Confirmed spam.',
+    resolved_at: '2026-01-16T09:00:00Z',
+    resolved_by_label: 'Platform administrator',
+  });
+  assert.equal(mapped.status, 'resolved');
+  assert.equal(mapped.reportIsHidden, true);
+  assert.equal(mapped.resolutionNote, 'Confirmed spam.');
+  assert.equal(mapped.resolvedAt, '2026-01-16T09:00:00Z');
+  assert.equal(mapped.resolvedByLabel, 'Platform administrator');
 });
 
 test('mapReportFlagFromApi exposes no flagger or reporter identity', () => {
   const mapped = mapReportFlagFromApi(sampleApiFlag);
-  assert.equal(Object.keys(mapped).sort().join(','), 'createdAt,id,reason,reference');
+  assert.equal(
+    Object.keys(mapped).sort().join(','),
+    'createdAt,id,reason,reference,reportId,reportIsHidden,reportTitle,resolutionNote,resolvedAt,resolvedByLabel,status'
+  );
+});
+
+const sampleApiModerationEvent = {
+  id: 5,
+  report_id: 42,
+  report_reference: 'CT-2026-0001',
+  report_title: 'Pothole on Main Street',
+  flag_id: 11,
+  action: 'flag_resolved',
+  note: 'Confirmed spam.',
+  actor_label: 'Platform administrator',
+  created_at: '2026-01-16T09:00:00Z',
+};
+
+test('mapModerationEventFromApi maps all backend fields', () => {
+  const mapped = mapModerationEventFromApi(sampleApiModerationEvent);
+  assert.equal(mapped.id, 5);
+  assert.equal(mapped.reportId, 42);
+  assert.equal(mapped.reference, 'CT-2026-0001');
+  assert.equal(mapped.reportTitle, 'Pothole on Main Street');
+  assert.equal(mapped.flagId, 11);
+  assert.equal(mapped.action, 'flag_resolved');
+  assert.equal(mapped.note, 'Confirmed spam.');
+  assert.equal(mapped.actorLabel, 'Platform administrator');
+  assert.equal(mapped.createdAt, '2026-01-16T09:00:00Z');
+});
+
+test('mapModerationEventFromApi handles null flag_id and note', () => {
+  const mapped = mapModerationEventFromApi({
+    ...sampleApiModerationEvent,
+    flag_id: null,
+    note: undefined,
+  });
+  assert.equal(mapped.flagId, null);
+  assert.equal(mapped.note, '');
+});
+
+test('mapCategoryFromApi includes id and active state', () => {
+  const mapped = mapCategoryFromApi({
+    ...sampleApiCategory,
+    id: 9,
+    is_active: false,
+  });
+  assert.equal(mapped.id, 9);
+  assert.equal(mapped.isActive, false);
+});
+
+test('mapReportFromApi maps assignment and visibility fields', () => {
+  const mapped = mapReportFromApi({
+    ...sampleApiReport,
+    assigned_agency_id: 3,
+    assigned_agency_name: 'Org A',
+    is_hidden: true,
+  });
+  assert.equal(mapped.assignedAgencyId, 3);
+  assert.equal(mapped.assignedAgencyName, 'Org A');
+  assert.equal(mapped.isHidden, true);
+});
+
+test('mapReportDetailFromApi defaults assignment and visibility fields', () => {
+  const mapped = mapReportDetailFromApi(sampleApiDetail, 42);
+  assert.equal(mapped.assignedAgencyId, null);
+  assert.equal(mapped.assignedAgencyName, null);
+  assert.equal(mapped.isHidden, false);
+});
+
+test('mapReportMarkerFromApi maps marker fields and coordinates', () => {
+  const mapped = mapReportMarkerFromApi({
+    id: 9,
+    reference: 'CT-2026-0009',
+    title: 'Broken streetlight',
+    category_name: 'Streetlights and electricity infrastructure',
+    category_slug: 'electricity',
+    status: 'Submitted',
+    priority: 'Normal',
+    state: 'Lagos State',
+    lga: 'Ikeja',
+    location: 'Allen Avenue',
+    latitude: '6.600000',
+    longitude: '3.350000',
+    supporters_count: 4,
+    created_at: '2026-01-16T09:00:00Z',
+  });
+  assert.deepEqual(mapped, {
+    id: 9,
+    reference: 'CT-2026-0009',
+    title: 'Broken streetlight',
+    category: 'Streetlights and electricity infrastructure',
+    categorySlug: 'electricity',
+    status: 'Submitted',
+    priority: 'Normal',
+    state: 'Lagos State',
+    lga: 'Ikeja',
+    location: 'Allen Avenue',
+    coordinates: { lat: 6.6, lng: 3.35 },
+    supporters: 4,
+    createdAt: '2026-01-16T09:00:00Z',
+  });
+  assert.equal('reporter' in mapped, false);
+  assert.equal('reporterDisplay' in mapped, false);
+});
+
+test('mapReportMarkerFromApi preserves null coordinates', () => {
+  const mapped = mapReportMarkerFromApi({
+    id: 10,
+    latitude: null,
+    longitude: null,
+    supporters_count: 0,
+  });
+  assert.equal(mapped.coordinates, null);
+  assert.equal(mapped.supporters, 0);
 });

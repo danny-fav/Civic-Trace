@@ -15,7 +15,7 @@ import { StatusBadge } from '../../components/StatusBadge.jsx';
 import { SafeImage } from '../../components/SafeImage.jsx';
 import { EmptyState, ErrorBanner, LoadingSkeleton } from '../../components/StateFeedback.jsx';
 import { useAppState } from '../../context/AppStateContext.jsx';
-import { BRAND_ASSETS } from '../../data/mockData.js';
+import { BRAND_ASSETS } from '../../data/brandAssets.js';
 import { reportsApi } from '../../services/civicService.js';
 import { mapReportFromApi } from '../../utils/reportApiMapping.js';
 

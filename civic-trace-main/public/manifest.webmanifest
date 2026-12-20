@@ -1,0 +1,47 @@
+{
+  "name": "CivicTrace — Civic Reporting",
+  "short_name": "CivicTrace",
+  "description": "Report community infrastructure issues, support neighbours, and track transparent authority resolution across Nigeria.",
+  "id": "/",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#F5F7F8",
+  "theme_color": "#102A43",
+  "categories": ["government", "utilities", "social"],
+  "icons": [
+    {
+      "src": "/icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "Explore reports",
+      "short_name": "Explore",
+      "description": "Browse public civic reports and the live map",
+      "url": "/reports"
+    },
+    {
+      "name": "Report an issue",
+      "short_name": "Report",
+      "description": "Submit a new infrastructure report",
+      "url": "/reports/new"
+    }
+  ]
+}

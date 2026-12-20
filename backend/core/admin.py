@@ -4,7 +4,7 @@ from django.contrib import admin, messages
 from django.contrib.auth.admin import UserAdmin as BaseUserAdmin
 from django.db import transaction
 
-from .models import Organization, User, UserRoleHistory, UserStatusHistory
+from .models import Organization, OrganizationClaimRequest, PasswordResetToken, User, UserOrganizationHistory, UserRoleHistory, UserStatusHistory
 
 
 def deactivate_selected_users(modeladmin, request, queryset):

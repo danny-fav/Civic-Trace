@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
-import { AlertCircle, CheckCircle2, Loader2, MapPin } from 'lucide-react';
+import { AlertCircle, CheckCircle2, Loader2 } from 'lucide-react';
 import { DashboardLayout } from '../../components/DashboardLayout.jsx';
 import { StatusBadge } from '../../components/StatusBadge.jsx';
-import { EmptyState, ErrorBanner } from '../../components/StateFeedback.jsx';
+import { EmptyState } from '../../components/StateFeedback.jsx';
+import { LocationPickerMap } from '../../components/LocationPickerMap.jsx';
 import { useAppState } from '../../context/AppStateContext.jsx';
 import { reportsApi } from '../../services/civicService.js';
 import { ISSUE_CATEGORIES, NIGERIAN_STATES } from '../../utils/civicConstants.js';
+import { validateCoordinateInput } from '../../utils/mapLogic.js';
 
 export function ResidentReportEditPage() {
   const { accessToken } = useAppState();
@@ -97,6 +99,14 @@ export function ResidentReportEditPage() {
     if (found) {
       setLga(found.lgas[0]);
     }
+    // A pin from the old state no longer matches the selected jurisdiction.
+    setLatitude('');
+    setLongitude('');
+  }, []);
+
+  const handleMapPick = useCallback((next) => {
+    setLatitude(next ? String(next.lat) : '');
+    setLongitude(next ? String(next.lng) : '');
   }, []);
 
   const handleSave = async (e) => {
@@ -123,10 +133,15 @@ export function ResidentReportEditPage() {
       setSaveError('Please complete state, LGA, and location.');
       return;
     }
-    if (!latitude.trim() || !longitude.trim()) {
-      setSaveError('Please provide coordinates.');
+    const coordinateValidation = validateCoordinateInput(latitude, longitude);
+    if (!coordinateValidation.isValid) {
+      setSaveError(
+        Object.values(coordinateValidation.errors).find(Boolean) ||
+          'Please check the latitude and longitude.'
+      );
       return;
     }
+    const resolvedCoordinates = coordinateValidation.coordinates;
 
     setSaving(true);
     try {
@@ -137,8 +152,8 @@ export function ResidentReportEditPage() {
         state: stateName,
         lga,
         location: location.trim(),
-        latitude: Number(latitude),
-        longitude: Number(longitude),
+        latitude: resolvedCoordinates ? resolvedCoordinates.lat : null,
+        longitude: resolvedCoordinates ? resolvedCoordinates.lng : null,
       }, accessToken);
       setSaved(true);
     } catch (err) {
@@ -393,41 +408,66 @@ export function ResidentReportEditPage() {
                 />
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <div className="space-y-1.5">
-                  <label
-                    htmlFor="edit-latitude"
-                    className="block text-sm font-medium text-[#102A43] dark:text-[#F2F6F8]"
-                  >
-                    Latitude <span className="text-red-600">*</span>
-                  </label>
-                  <input
-                    id="edit-latitude"
-                    type="number"
-                    step="any"
-                    value={latitude}
-                    onChange={(e) => setLatitude(e.target.value)}
-                    disabled={!editable || saving}
-                    className="w-full px-3.5 py-2.5 rounded border border-[#CBD5E1] dark:border-[#30414D] bg-[#F5F7F8] dark:bg-[#101820] text-sm text-[#102A43] dark:text-[#F2F6F8]"
-                  />
+              <div className="space-y-3">
+                <LocationPickerMap
+                  latitude={latitude}
+                  longitude={longitude}
+                  onChange={handleMapPick}
+                  center={selectedStateObj.center}
+                  disabled={!editable || saving}
+                  label="Pin report location on the map"
+                />
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="edit-latitude"
+                      className="block text-sm font-medium text-[#102A43] dark:text-[#F2F6F8]"
+                    >
+                      Latitude{' '}
+                      <span className="font-normal text-[#64748B] dark:text-[#A6B4BF]">
+                        (optional)
+                      </span>
+                    </label>
+                    <input
+                      id="edit-latitude"
+                      type="number"
+                      step="any"
+                      inputMode="decimal"
+                      value={latitude}
+                      onChange={(e) => setLatitude(e.target.value)}
+                      disabled={!editable || saving}
+                      placeholder="e.g. 6.5954"
+                      className="w-full px-3.5 py-2.5 rounded border border-[#CBD5E1] dark:border-[#30414D] bg-[#F5F7F8] dark:bg-[#101820] text-sm text-[#102A43] dark:text-[#F2F6F8]"
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="edit-longitude"
+                      className="block text-sm font-medium text-[#102A43] dark:text-[#F2F6F8]"
+                    >
+                      Longitude{' '}
+                      <span className="font-normal text-[#64748B] dark:text-[#A6B4BF]">
+                        (optional)
+                      </span>
+                    </label>
+                    <input
+                      id="edit-longitude"
+                      type="number"
+                      step="any"
+                      inputMode="decimal"
+                      value={longitude}
+                      onChange={(e) => setLongitude(e.target.value)}
+                      disabled={!editable || saving}
+                      placeholder="e.g. 3.3532"
+                      className="w-full px-3.5 py-2.5 rounded border border-[#CBD5E1] dark:border-[#30414D] bg-[#F5F7F8] dark:bg-[#101820] text-sm text-[#102A43] dark:text-[#F2F6F8]"
+                    />
+                  </div>
                 </div>
-                <div className="space-y-1.5">
-                  <label
-                    htmlFor="edit-longitude"
-                    className="block text-sm font-medium text-[#102A43] dark:text-[#F2F6F8]"
-                  >
-                    Longitude <span className="text-red-600">*</span>
-                  </label>
-                  <input
-                    id="edit-longitude"
-                    type="number"
-                    step="any"
-                    value={longitude}
-                    onChange={(e) => setLongitude(e.target.value)}
-                    disabled={!editable || saving}
-                    className="w-full px-3.5 py-2.5 rounded border border-[#CBD5E1] dark:border-[#30414D] bg-[#F5F7F8] dark:bg-[#101820] text-sm text-[#102A43] dark:text-[#F2F6F8]"
-                  />
-                </div>
+                <p className="text-xs text-[#64748B] dark:text-[#A6B4BF]">
+                  Coordinates are optional. Add or update the pin so the report appears on the
+                  public map, or clear both fields to remove it from the map.
+                </p>
               </div>
 
               <div className="pt-4 flex items-center justify-end gap-3">

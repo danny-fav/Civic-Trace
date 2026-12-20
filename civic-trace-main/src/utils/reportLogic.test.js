@@ -5,6 +5,9 @@ import {
   validateReportForm,
   validateLoginForm,
   validateRegisterForm,
+  validatePasswordResetRequestForm,
+  validatePasswordResetConfirmForm,
+  validateChangePasswordForm,
   validateProgressUpdate,
   computeResidentStats,
   computeAuthorityStats,
@@ -240,4 +243,105 @@ test('buildExploreSearchUrl passes the category slug (not the label) and keyword
     '/reports?q=drainage&category=drainage',
   );
   assert.ok(!buildExploreSearchUrl('', 'roads').includes('Roads'));
+});
+
+test('validateRegisterForm validates state and LGA against supported Nigerian jurisdictions', () => {
+  const base = {
+    fullName: 'Amina Bello',
+    email: 'amina@civictrace.ng',
+    password: 'password123',
+    confirmPassword: 'password123',
+    acceptTerms: true,
+    state: 'Lagos State',
+    lga: 'Ikeja',
+  };
+  assert.equal(validateRegisterForm(base).isValid, true);
+
+  const missingState = validateRegisterForm({ ...base, state: '', lga: '' });
+  assert.equal(missingState.isValid, false);
+  assert.ok(missingState.errors.state);
+  assert.ok(missingState.errors.lga);
+
+  const unsupportedState = validateRegisterForm({ ...base, state: 'Atlantis' });
+  assert.equal(unsupportedState.isValid, false);
+  assert.ok(unsupportedState.errors.state);
+
+  const wrongLga = validateRegisterForm({ ...base, lga: 'Port Harcourt' });
+  assert.equal(wrongLga.isValid, false);
+  assert.ok(wrongLga.errors.lga);
+
+  const validFct = validateRegisterForm({
+    ...base,
+    state: 'FCT Abuja',
+    lga: 'Bwari',
+  });
+  assert.equal(validFct.isValid, true);
+});
+
+test('password reset request validation requires a valid email', () => {
+  assert.equal(validatePasswordResetRequestForm({ email: 'bad' }).isValid, false);
+  assert.ok(validatePasswordResetRequestForm({ email: 'bad' }).errors.email);
+  assert.equal(
+    validatePasswordResetRequestForm({ email: 'amina@civictrace.ng' }).isValid,
+    true
+  );
+});
+
+test('password reset confirm validation checks length and match', () => {
+  assert.equal(
+    validatePasswordResetConfirmForm({
+      password: 'short',
+      confirmPassword: 'short',
+    }).isValid,
+    false
+  );
+  assert.equal(
+    validatePasswordResetConfirmForm({
+      password: 'NewSecurePass456!',
+      confirmPassword: 'Different456!',
+    }).isValid,
+    false
+  );
+  assert.equal(
+    validatePasswordResetConfirmForm({
+      password: 'NewSecurePass456!',
+      confirmPassword: 'NewSecurePass456!',
+    }).isValid,
+    true
+  );
+});
+
+test('change password validation requires current password, new length, match, and difference', () => {
+  assert.equal(
+    validateChangePasswordForm({
+      currentPassword: '',
+      newPassword: 'NewSecurePass456!',
+      newPasswordConfirm: 'NewSecurePass456!',
+    }).isValid,
+    false
+  );
+  assert.equal(
+    validateChangePasswordForm({
+      currentPassword: 'OldSecurePass123!',
+      newPassword: 'OldSecurePass123!',
+      newPasswordConfirm: 'OldSecurePass123!',
+    }).isValid,
+    false
+  );
+  assert.equal(
+    validateChangePasswordForm({
+      currentPassword: 'OldSecurePass123!',
+      newPassword: 'NewSecurePass456!',
+      newPasswordConfirm: 'OtherPass456!',
+    }).isValid,
+    false
+  );
+  assert.equal(
+    validateChangePasswordForm({
+      currentPassword: 'OldSecurePass123!',
+      newPassword: 'NewSecurePass456!',
+      newPasswordConfirm: 'NewSecurePass456!',
+    }).isValid,
+    true
+  );
 });

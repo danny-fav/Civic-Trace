@@ -8,6 +8,7 @@ import {
   Users,
 } from 'lucide-react';
 import { DashboardLayout } from '../../components/DashboardLayout.jsx';
+import { AnalyticsPanel } from '../../components/AnalyticsPanel.jsx';
 import { useAppState } from '../../context/AppStateContext.jsx';
 import { REPORT_STATUSES, STATUS_STYLES } from '../../utils/civicConstants.js';
 import { adminStatsApi } from '../../services/civicService.js';
@@ -214,6 +215,8 @@ export function AdminOverviewPage() {
           </div>
         </section>
       </div>
+
+      <AnalyticsPanel scope="admin" accessToken={accessToken} />
     </DashboardLayout>
   );
 }

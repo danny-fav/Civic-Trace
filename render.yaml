@@ -6,11 +6,16 @@ services:
     env: python
     buildCommand: "pip install -r requirements.txt && python manage.py migrate --noinput && python manage.py bootstrap_admin --non-interactive && python manage.py collectstatic --noinput"
     startCommand: "gunicorn config.wsgi --bind 0.0.0.0:$PORT --workers 3 --timeout 120 --access-logfile - --error-logfile -"
+    healthCheckPath: /api/v1/health/ready/
     envVars:
       - key: DJANGO_ENV
         value: production
       - key: DEBUG
         value: "False"
+      - key: APP_VERSION
+        value: "1.0.0"
+      - key: LOG_LEVEL
+        value: INFO
       - key: SECURE_PROXY_SSL_HEADER
         value: HTTP_X_FORWARDED_PROTO,https
       # Frontend (vercel.app) and backend (onrender.com) are cross-site,
@@ -20,8 +25,14 @@ services:
         value: "None"
       - key: CSRF_COOKIE_SAMESITE
         value: "None"
+      - key: EMAIL_BACKEND
+        value: django.core.mail.backends.smtp.EmailBackend
+      - key: EMAIL_PORT
+        value: "587"
+      - key: EMAIL_USE_TLS
+        value: "True"
       # Secrets and per-deployment values are managed in the Render
-      # dashboard, never committed here.
+      # dashboard, never committed here. See docs/DEPLOYMENT.md.
       - key: SECRET_KEY
         sync: false
       - key: DATABASE_URL
@@ -31,6 +42,32 @@ services:
       - key: CORS_ALLOWED_ORIGINS
         sync: false
       - key: CSRF_TRUSTED_ORIGINS
+        sync: false
+      - key: FRONTEND_URL
+        sync: false
+      - key: REDIS_URL
+        sync: false
+      - key: SENTRY_DSN
+        sync: false
+      - key: AWS_STORAGE_BUCKET_NAME
+        sync: false
+      - key: AWS_S3_REGION_NAME
+        sync: false
+      - key: AWS_S3_ENDPOINT_URL
+        sync: false
+      - key: AWS_S3_CUSTOM_DOMAIN
+        sync: false
+      - key: AWS_ACCESS_KEY_ID
+        sync: false
+      - key: AWS_SECRET_ACCESS_KEY
+        sync: false
+      - key: EMAIL_HOST
+        sync: false
+      - key: EMAIL_HOST_USER
+        sync: false
+      - key: EMAIL_HOST_PASSWORD
+        sync: false
+      - key: DEFAULT_FROM_EMAIL
         sync: false
       - key: SUPERADMIN_EMAIL
         sync: false

@@ -7,6 +7,10 @@ import { defineConfig } from 'vite';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
+// Dev proxy target for /api/v1. Defaults to the local Django server;
+// override with VITE_API_PROXY_TARGET to point at a deployed backend.
+const apiProxyTarget = process.env.VITE_API_PROXY_TARGET || 'http://127.0.0.1:8000';
+
 export default defineConfig(() => {
   return {
     plugins: [
@@ -38,7 +42,7 @@ export default defineConfig(() => {
       watch: process.env.DISABLE_HMR === 'true' ? null : {},
       proxy: {
         '/api/v1': {
-          target: 'https://civic-trace.onrender.com',
+          target: apiProxyTarget,
           changeOrigin: true,
         },
       },

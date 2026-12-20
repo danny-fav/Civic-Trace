@@ -1,20 +1,23 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link, useLocation, useNavigate, useParams } from 'react-router-dom';
 import {
   ArrowLeft,
   Calendar,
   Flag,
   MapPin,
-  Share2,
   ThumbsUp,
 } from 'lucide-react';
 import { reportsApi } from '../../services/civicService.js';
 import { mapReportDetailFromApi, mapCommentFromApi } from '../../utils/reportApiMapping.js';
 import { REPORT_FLAG_REASONS } from '../../utils/civicConstants.js';
+import { buildPageSeo, buildReportSeo } from '../../utils/seo.js';
+import { useDocumentSeo } from '../../hooks/useDocumentSeo.js';
 import { useAppState } from '../../context/AppStateContext.jsx';
 import { StatusBadge } from '../../components/StatusBadge.jsx';
 import { SafeImage } from '../../components/SafeImage.jsx';
 import { EmptyState, ErrorBanner } from '../../components/StateFeedback.jsx';
+import { ReportTimeline } from '../../components/ReportTimeline.jsx';
+import { ShareButtons } from '../../components/ShareButtons.jsx';
 
 function formatDate(isoString) {
   if (!isoString) return '';
@@ -34,8 +37,8 @@ export function ReportDetailsPage() {
   const [report, setReport] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
-  const [copiedLink, setCopiedLink] = useState(false);
   const [supportPending, setSupportPending] = useState(false);
+  const [supportError, setSupportError] = useState('');
 
   // --- Comments state ---
   const [comments, setComments] = useState([]);
@@ -53,6 +56,25 @@ export function ReportDetailsPage() {
   const [flagMessage, setFlagMessage] = useState(null);
 
   const reportId = Number(id);
+
+  // Per-report SEO/social metadata; falls back to a neutral page record
+  // while loading or when the report is not found.
+  const seo = useMemo(() => {
+    if (report) return buildReportSeo(report);
+    if (loading) {
+      return buildPageSeo({
+        title: 'Loading report',
+        description: 'Loading a civic report on CivicTrace.',
+        path: `/reports/${Number.isInteger(reportId) && reportId > 0 ? reportId : ''}`,
+      });
+    }
+    return buildPageSeo({
+      title: 'Report not found',
+      description: 'The requested civic report could not be located in the registry.',
+      path: '/reports',
+    });
+  }, [report, loading, reportId]);
+  useDocumentSeo(seo);
 
   const fetchReport = useCallback(async () => {
     if (!Number.isInteger(reportId) || reportId < 1) {
@@ -112,12 +134,32 @@ export function ReportDetailsPage() {
   };
 
   const handleToggleSupport = async () => {
-    if (isAuthLoading) return;
+    if (supportPending || isAuthLoading) return;
     if (!isAuthenticated) {
       navigate('/login', { state: { from: location } });
       return;
     }
+    if (!report) return;
+
+    // Optimistic update: flip immediately, reconcile with the server result,
+    // and roll back to the exact previous values on any failure.
+    const previous = {
+      supportedByMe: Boolean(report.supportedByMe),
+      supporters: Number(report.supporters) || 0,
+    };
+    const optimisticSupported = !previous.supportedByMe;
+    setSupportError('');
     setSupportPending(true);
+    setReport((prev) =>
+      prev
+        ? {
+            ...prev,
+            supportedByMe: optimisticSupported,
+            supporters: Math.max(0, prev.supporters + (optimisticSupported ? 1 : -1)),
+          }
+        : prev
+    );
+
     try {
       const result = await reportsApi.toggleSupport(reportId, accessToken);
       setReport((prev) => ({
@@ -126,7 +168,20 @@ export function ReportDetailsPage() {
         supporters: result.supporters_count,
       }));
     } catch (err) {
-      // Do not update support state on failure.
+      setReport((prev) =>
+        prev
+          ? {
+              ...prev,
+              supportedByMe: previous.supportedByMe,
+              supporters: previous.supporters,
+            }
+          : prev
+      );
+      setSupportError(
+        err?.status === 401
+          ? 'Your session expired. Sign in again to update your support.'
+          : 'Unable to update your support right now. Please try again.'
+      );
     } finally {
       setSupportPending(false);
     }
@@ -136,16 +191,6 @@ export function ReportDetailsPage() {
     fetchReport();
     fetchComments();
   }, [fetchReport, fetchComments]);
-
-  const handleShare = () => {
-    try {
-      navigator.clipboard?.writeText(window.location.href);
-    } catch {
-      // ignore clipboard errors
-    }
-    setCopiedLink(true);
-    setTimeout(() => setCopiedLink(false), 2000);
-  };
 
   const handleReportClick = () => {
     if (isAuthLoading) return;
@@ -335,18 +380,19 @@ export function ReportDetailsPage() {
           </div>
 
           <div className="flex flex-wrap lg:flex-col items-stretch gap-2.5 shrink-0">
-            <button
-              type="button"
-              onClick={handleShare}
-              className="px-4 py-2 rounded border border-[#CBD5E1] dark:border-[#30414D] text-xs font-semibold text-[#263746] dark:text-[#A6B4BF] hover:bg-[#F5F7F8] dark:hover:bg-[#101820] inline-flex items-center justify-center gap-1.5"
-            >
-              <Share2 className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>{copiedLink ? 'Link copied' : 'Share report link'}</span>
-            </button>
+            <ShareButtons
+              url={
+                typeof window !== 'undefined' && window.location
+                  ? `${window.location.origin}/reports/${report.id}`
+                  : `/reports/${report.id}`
+              }
+              title={report.title}
+            />
             <button
               type="button"
               onClick={handleToggleSupport}
               disabled={supportPending || isAuthLoading}
+              aria-busy={supportPending}
               aria-label={
                 report.supportedByMe
                   ? 'Remove your support for this report'
@@ -363,6 +409,14 @@ export function ReportDetailsPage() {
                 {report.supportedByMe ? 'Supported' : 'Support'} ({report.supporters})
               </span>
             </button>
+            {supportError && (
+              <p
+                role="alert"
+                className="text-[11px] text-red-700 dark:text-red-300 max-w-[220px]"
+              >
+                {supportError}
+              </p>
+            )}
             <button
               type="button"
               onClick={handleReportClick}
@@ -521,6 +575,25 @@ export function ReportDetailsPage() {
                 No photographs were attached to this submission.
               </div>
             )}
+          </section>
+
+          {/* Resolution timeline */}
+          <section className="bg-white dark:bg-[#192630] border border-[#E2E8F0] dark:border-[#30414D] rounded-lg p-6 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="text-lg font-semibold text-[#102A43] dark:text-[#F2F6F8]">
+                Resolution timeline
+              </h2>
+              <span className="text-xs text-[#64748B] dark:text-[#A6B4BF]">
+                {report.statusHistory.length}{' '}
+                {report.statusHistory.length === 1 ? 'update' : 'updates'}
+                {report.resolutionPhotos.length > 0
+                  ? ` · ${report.resolutionPhotos.length} evidence ${
+                      report.resolutionPhotos.length === 1 ? 'photo' : 'photos'
+                    }`
+                  : ''}
+              </span>
+            </div>
+            <ReportTimeline report={report} />
           </section>
 
           {/* Description */}

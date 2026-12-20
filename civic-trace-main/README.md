@@ -4,7 +4,7 @@
 
 CivicTrace is a Nigeria-focused civic technology web application enabling residents to report community and infrastructure problems, browse and support public reports, track progress through transparent status timelines, and view authority responses and resolution evidence.
 
-The codebase is written exclusively in **JavaScript and React JSX** (`.js` / `.jsx`) with Tailwind CSS v4 and a centralized API service layer structured for integration with a **Django REST Framework** backend.
+The codebase is written exclusively in **JavaScript and React JSX** (`.js` / `.jsx`) with Tailwind CSS v4 and a centralized API service layer connected to the **Django REST Framework** backend in `../backend`.
 
 ---
 
@@ -21,45 +21,64 @@ The codebase is written exclusively in **JavaScript and React JSX** (`.js` / `.j
 
 ```text
 .
-├── index.html                  # Document entry, Inter & JetBrains Mono fonts, metadata
+├── Dockerfile                  # Multi-stage build: Node 22 Vite build -> nginx runtime
+├── nginx.conf                  # SPA serve, gzip, security headers, /api + /media proxy
+├── index.html                  # Document entry, Inter & JetBrains Mono fonts, meta/OG/Twitter tags, manifest/icons
 ├── metadata.json               # Application manifest
-├── vite.config.js              # Vite configuration (React + Tailwind v4)
+├── public/                     # PWA assets: manifest.webmanifest, sw.js, offline.html, icons/, robots.txt, sitemap.xml
+├── vite.config.js              # Vite config (React + Tailwind v4 + /api/v1 dev proxy)
 ├── scripts/
 │   └── check-syntax.js         # Pure JS/JSX syntax & zero-TypeScript check
 ├── .env.example                # Environment variable template
 ├── package.json                # Dependencies and scripts
-├── bun.lock                    # Lockfile
+├── vercel.json                 # SPA rewrites for Vercel deployment
 └── src/
     ├── App.jsx                 # Client router & role-guarded route tree
     ├── main.jsx                # React root mount
     ├── index.css               # Tailwind v4 setup & dark mode custom variant
     ├── components/
+    │   ├── AnalyticsPanel.jsx   # Admin/authority analytics: trends, SLA, hotspots, CSV export
+    │   ├── ChangePasswordSection.jsx # Authenticated password change form
     │   ├── ConfirmDialog.jsx
+    │   ├── OfflineBanner.jsx    # Connectivity status strip for cached offline shell
+    │   ├── ShareButtons.jsx     # Native/WhatsApp/X/copy-link report sharing
     │   ├── DashboardLayout.jsx # Responsive sidebar workspace shell
-    │   ├── InteractiveMapPanel.jsx # Map visualization (static image + pin clusters)
-    │   ├── ProtectedRoute.jsx  # Role-based route guards (frontend UX only)
+    │   ├── InteractiveMapPanel.jsx # Real Leaflet clustered map, selected-report summary, accessible report list
+    │   ├── LocationPickerMap.jsx # Shared Leaflet location picker for Submit/Edit (pin, drag, geolocation, clear)
+    │   ├── ReportMapCanvas.jsx # Leaflet map canvas: clustered divIcon markers, focus/selection, tile fallback
+    │   ├── ProtectedRoute.jsx  # Role-based route guards (backend remains authoritative)
     │   ├── PublicLayout.jsx    # Public topbar + footer shell
     │   ├── ReportCard.jsx
     │   ├── SafeImage.jsx
     │   ├── StateFeedback.jsx   # EmptyState, ErrorBanner, LoadingSkeleton
     │   └── StatusBadge.jsx     # Light/dark WCAG AA status indicators
     ├── context/
-    │   ├── AppStateContext.jsx # Prototype in-memory state (mock data only)
+    │   ├── AppStateContext.jsx # Backend-derived auth session + unread notifications
     │   └── ThemeContext.jsx    # Dual light/dark theme persistence
+    ├── hooks/
+    │   └── useDocumentSeo.js   # Applies/restores per-page title, description, OG/Twitter, canonical
     ├── data/
-    │   └── mockData.js         # Sample reports, users, agencies (demo data only)
+    │   └── brandAssets.js      # Shared logo, avatar and illustrative map images
     ├── pages/
-    │   ├── public/             # Home, Explore, Details, Submit, About, Login, Register
-    │   ├── resident/           # Dashboard, My Reports, Notifications, Profile
+    │   ├── public/             # Home, Explore, Details, Submit, About, Login, Register, Forgot/Reset Password
+    │   ├── resident/           # Dashboard, My Reports, Notifications, Profile, Edit, Organization Onboarding
     │   ├── authority/          # Overview, Queue, Report Management, Activity, Org Profile
-    │   ├── admin/              # Overview, Users, Organizations, Report Moderation, Categories
+    │   ├── admin/              # Overview, Users, Organizations & Claims, Report Moderation, Categories
     │   └── NotFoundPage.jsx
     ├── services/
-    │   └── civicService.js     # Centralized DRF API client (stubs until backend exists)
+    │   └── civicService.js     # Centralized DRF API client (auth, reports, admin, authority)
     └── utils/
+        ├── analytics.js        # Analytics normalization, duration/percent formatting, trend bars
         ├── civicConstants.js   # 6 categories, 7 statuses, Nigerian states/LGAs, roles
+        ├── errorReporting.js   # Optional Sentry Loader Script init (privacy defaults, no-op without DSN)
+        ├── imageTools.js       # Client-side image validation, crop geometry, resize/compress
+        ├── mapLogic.js         # Coordinate normalization/validation, clustering, bbox, location facets
+        ├── reportApiMapping.js # API <-> UI model mapping
         ├── reportLogic.js      # Pure filtering, sorting, form validation, metrics
-        └── reportLogic.test.js # Node built-in unit test suite
+        ├── seo.js              # SEO metadata builders and DOM application/restore helpers
+        ├── share.js            # Report share URL builders (WhatsApp/X) and clipboard fallback
+        ├── sla.js              # SLA calculation + formatting helpers
+        └── *.test.js           # Node built-in unit tests (utils + services)
 ```
 
 ---
@@ -90,17 +109,17 @@ Open `http://localhost:3000` in your browser.
 |--------|-------------|
 | `npm run dev` | Starts the Vite development server on port 3000 |
 | `npm run build` | Generates the optimized production bundle in `dist/` |
-| `npm start` | Serves the compiled `dist/` bundle via `vite preview` |
+| `npm start` | Serves the compiled `dist/` bundle via `vite preview` on port 3000 |
 | `npm run preview` | Preview the production build locally |
-| `npm run lint` | Runs `scripts/check-syntax.js` (esbuild parse validation across all `.js`/`.jsx` files and confirms zero `.ts`/`.tsx` files exist) |
-| `npm test` | Runs unit tests (`node --test src/utils/*.test.js`) |
-| `npm run clean` | Removes the `dist/` directory |
+| `npm run lint` | Runs `scripts/check-syntax.js` (esbuild parse validation, zero TypeScript) |
+| `npm test` | Runs unit tests (`src/utils/*.test.js` and `src/services/*.test.js`) |
+| `npm run clean` | Removes the `dist/` directory (cross-platform) |
 
 ---
 
 ## 4. Required Environment Variables
 
-Copy `.env.example` to `.env` and configure:
+Copy `.env.example` to `.env` and configure if needed:
 
 ```bash
 cp .env.example .env
@@ -108,43 +127,75 @@ cp .env.example .env
 
 | Variable | Description | Default |
 |----------|-------------|---------|
-| `VITE_API_BASE_URL` | Base URL for the Django REST Framework backend | `/api/v1` |
+| `VITE_API_BASE_URL` | Base URL for the Django REST Framework API | `/api/v1` |
+| `VITE_API_PROXY_TARGET` | Dev-server proxy target for `/api/v1` | `http://127.0.0.1:8000` |
 | `APP_URL` | Public URL where this frontend is hosted | `http://localhost:3000` |
+| `VITE_SENTRY_DSN` | Optional https Sentry SaaS DSN for production browser error tracking (loader script; nothing loaded when unset/invalid) | unset |
+| `VITE_SENTRY_TRACES_SAMPLE_RATE` | Frontend traces sample rate (`0.0`–`1.0`) | `0` |
+| `VITE_APP_VERSION` | Release label attached to frontend Sentry events | unset |
 
 ---
 
-## 5. Connecting to Django REST Framework
+## 5. Backend Integration
 
-The frontend is ready for Django backend integration via `src/services/civicService.js`. The service layer exports:
+All pages fetch live data from the Django REST Framework backend through `src/services/civicService.js`:
 
-- **`API_BASE_URL`** — configurable via `VITE_API_BASE_URL` environment variable
-- **`buildDjangoEndpoint(path)`** — builds a full API URL from a path
-- **`authApi`** — login, register, logout, me
-- **`reportsApi`** — list, get, create, uploadPhotos, updateStatus, addComment, toggleSupport, flag
-- **`usersApi`** — list, get, updateStatus, updateRole
-- **`organizationsApi`** — list, get, updateApproval
-- **`categoriesApi`** — list, create, toggleActive
+- **`API_BASE_URL`** — configurable via `VITE_API_BASE_URL`
+- **`authApi`** — CSRF token, login, register (with name/state/LGA), refresh, logout, me, profile update, password reset request/confirm, change password
+- **`reportsApi`** — list (filters/bbox/pagination), map markers (`reports/map/`), live State/LGA locations (`reports/locations/`), get, create, mine, update, photo upload, comments, support toggle, flag
+- **`adminReportsApi`** - admin report listing, assignment, status updates, flag listing/decisions, report visibility, moderation history
+- **`adminUsersApi`** — list, detail, status, role, organization assignment, profile update, audit history
+- **`organizationsApi`** — admin organization list, detail, update, approval (with optional reviewer note)
+- **`onboardingApi`** — public approved organizations, submit new-organization/claim requests, own onboarding history, admin claim listing and approve/reject decisions
+- **`adminStatsApi`** — dashboard counts for users, reports, organizations, flags
+- **`authorityReportsApi`** — org-scoped report list, activity, status updates, agency organization details, resolution evidence upload
+- **`notificationsApi`** — list, unread count, mark one read, mark all read
+- **`categoriesApi`** - list categories (admin includes inactive), create and edit/activate/deactivate (admin)
+- **`analyticsApi`** - admin overview + CSV export (`admin/analytics/`, `admin/analytics/export/`) and organization-scoped authority overview + CSV export (`authority/analytics/`, `authority/analytics/export/`); downloads use authenticated fetch, parse `Content-Disposition`, and trigger a blob download.
 
-Each method uses `fetch()` with JSON request/response handling. File uploads use `FormData` (the browser sets the multipart `Content-Type` boundary automatically). Authentication headers accept a bearer token that can later use Django-issued credentials.
+Phase 7 product polish behavior:
 
-Until Django is implemented, all service methods are clearly identified stubs — they do not make live backend calls and do not pretend that API calls succeed.
+- **Analytics**: `AnalyticsPanel` is embedded on the admin and authority overviews (server enforces scope), with loading skeletons, retryable errors, empty states, accessible trend data table, hotspot bars, category workload, and CSV export with success/error feedback.
+- **Sharing & supports**: public report details offer native share, WhatsApp, X, and copy-link (clipboard API + `execCommand` fallback) plus optimistic support toggles that reconcile with the server and roll back with an inline error on failure.
+- **PWA/offline**: production builds register `public/sw.js`; the manifest, icons, `offline.html`, and offline banner cover low-bandwidth/offline launches. The service worker caches only the app shell and static assets (never `/api/` or cross-origin requests), and map tiles still need network access.
+- **Image processing**: Submit Report photos (up to 4, with original/4:3/square framing) and authority resolution evidence are validated (JPEG/PNG/WebP, max 5 MB) and resized/compressed on-device before upload.
+- **SEO & accessibility**: dynamic per-page/report title, description, Open Graph/Twitter tags, and canonical URLs (`useDocumentSeo`); `robots.txt` and `sitemap.xml`; skip-to-content links, `#main-content` landmarks, dialog semantics/Escape close for the mobile sidebar, labelled controls, and reduced-motion/contrast-friendly styles.
+
+Foundation hardening (Phase 8):
+
+- **Error tracking**: production builds call `initErrorTracking` before React mounts. When `VITE_SENTRY_DSN` is a valid `https` Sentry SaaS DSN, the Sentry Loader Script is loaded with `sendDefaultPii: false` and a clamped trace sample rate; invalid/unset DSNs (and self-hosted Sentry) load nothing, so the app has no runtime dependency on Sentry.
+- **Docker-ready build**: `Dockerfile` builds the Vite bundle and serves it with nginx (`nginx.conf`) including SPA fallback, compressed assets, security headers (`X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, `Permissions-Policy`), `/healthz`, no-cache for `/sw.js`/manifest/HTML, and reverse-proxy routes for `/api/` and `/media/` to the backend service. The root `docker-compose.yml` wires PostgreSQL + Redis + backend + frontend (see [`../docs/DEPLOYMENT.md`](../docs/DEPLOYMENT.md)).
+- **Tests**: utility/service suite covers 283 frontend unit tests (including Sentry loader URL/init behavior); CI adds production deployment checks and Compose config validation.
+
+Map & location behavior:
+
+- Explore uses Leaflet with OpenStreetMap tiles, clustered markers from `GET /reports/map/`, live State/LGA filters from `GET /reports/locations/` (static supported states as fallback), and map↔list selection sync including a card "Map" action for reports with coordinates.
+- Reports without coordinates remain listed and selectable but are clearly marked as not plotted.
+- Submit and Edit use the shared `LocationPickerMap` (click or drag pin, browser geolocation when available, clear pin) plus optional manual latitude/longitude fields; coordinates are sent as numbers when pinned or `null` when cleared.
+
+Account lifecycle routes: `/login`, `/register` (name, state, LGA validated against `civicConstants`), `/forgot-password`, `/reset-password?token=...`; authenticated residents/authority staff reach organization onboarding at `/onboarding/organization` (sidebar "Organization access"), where they can request a new organization or claim an approved one and track review status. Password changes are available from the resident and authority profile pages.
+
+Authentication model:
+
+- Access token is kept in memory only (never `localStorage`/`sessionStorage`)
+- Refresh token lives in a backend-managed HttpOnly cookie
+- CSRF token is fetched from `GET /api/v1/auth/csrf-token/` and sent as `X-CSRFToken`
+- On 401, the client attempts one automatic refresh + retry, deduplicating concurrent refreshes
+- Session restoration on startup uses `POST /api/v1/auth/refresh/` then `GET /api/v1/auth/me/`
+
+Role guards (resident / authority / admin) in `ProtectedRoute` are UX-only; Django enforces authorization on every endpoint.
 
 ---
 
-## 6. Mock Data & Prototype Boundaries
+## 6. Known Gaps
 
-All initial demonstration records live in `src/data/mockData.js`:
+See the root [`PHASES.md`](../PHASES.md) for the completion roadmap. Current known gaps include:
 
-- `INITIAL_REPORTS` — Sample reports covering all 6 issue categories and all 7 lifecycle statuses.
-- `INITIAL_USERS` — Sample accounts for Resident, Authority Staff, and Platform Administrator roles.
-- `INITIAL_ORGANIZATIONS` — Sample agencies with fictitious contact details.
-- `INITIAL_NOTIFICATIONS` and `INITIAL_ACTIVITY_LOG`.
-
-**Important:** All sample data is illustrative only. Sample organizations are not verified government partners. Sample metrics are not actual nationwide impact figures. Contact details are fictitious placeholder values.
-
-Mutations during preview (submitting reports, toggling support, posting comments, updating status) update live in-memory React state via `src/context/AppStateContext.jsx`. These are prototype-only operations. Django will enforce real permissions and data persistence on the backend.
-
-Route guards distinguish guests, residents, authority staff, and administrators. These are frontend UX guards only — Django enforces real authorization.
+- Uploaded photos and resolution evidence use backend-local media storage in local development; production deployments should configure the backend's S3-compatible storage (or `SERVE_MEDIA_FILES=True` with a persistent volume for single-node/Compose)
+- Frontend Sentry integration uses the SaaS Loader Script only (self-hosted Sentry requires bundling `@sentry/browser` instead)
+- Map tiles require network access to OpenStreetMap; the app shell/static assets work offline but offline map tiles are not cached
+- Service worker registration is production-only; API responses remain network-only by design
+- `robots.txt`/`sitemap.xml` use the placeholder public origin `https://civictrace.ng` and must be updated for the real deployment domain
 
 ---
 
@@ -155,23 +206,13 @@ npm run build
 npm start
 ```
 
-The production build outputs static assets to `dist/`. `npm start` serves them via Vite's preview server.
+The production build outputs static assets to `dist/`. Deploy `dist/` to Vercel (SPA rewrites are configured in `vercel.json`), or build the container image (`docker build -t civictrace-web .`) and run it behind TLS. For a complete local parity stack (PostgreSQL + Redis + backend + nginx frontend), use the root `docker-compose.yml`; operational steps, backups, rate limits, monitoring and rollback are documented in [`../docs/DEPLOYMENT.md`](../docs/DEPLOYMENT.md) and [`../docs/LAUNCH_CHECKLIST.md`](../docs/LAUNCH_CHECKLIST.md).
 
 ---
 
-## 8. Linting
+## 8. Running Frontend and Backend Together
 
-```bash
-npm run lint
-```
-
-Validates that all files are parseable JavaScript/JSX and that no TypeScript (`.ts`/`.tsx`) files exist.
-
----
-
-## 9. Running Frontend and Backend Together
-
-The Django backend lives in the sibling `backend/` directory. Start both servers in separate terminals:
+The Django backend lives in the sibling `backend/` directory. Start both servers in separate terminals.
 
 **Terminal 1 — Backend (Django):**
 
@@ -187,12 +228,12 @@ python manage.py runserver
 **Terminal 2 — Frontend (Vite):**
 
 ```bash
-cd ai-studio/civic-trace-main
+cd civic-trace-main
 npm install
 npm run dev
 ```
 
-The frontend runs on `http://localhost:3000` and proxies `/api/v1` requests to the Django backend at `http://127.0.0.1:8000` via the Vite development proxy (configured in `vite.config.js`). Django CORS settings control which browser origins may make cross-origin requests; they do not proxy traffic. Both servers must run during local development.
+The frontend runs on `http://localhost:3000` and proxies `/api/v1` to `http://127.0.0.1:8000` (override with `VITE_API_PROXY_TARGET`).
 
 Verify the backend health endpoint through the Vite proxy:
 
@@ -200,5 +241,3 @@ Verify the backend health endpoint through the Vite proxy:
 curl http://localhost:3000/api/v1/health/
 # Expected: {"status":"ok","service":"civictrace-backend"}
 ```
-
----

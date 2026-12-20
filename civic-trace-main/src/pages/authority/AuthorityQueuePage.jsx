@@ -3,6 +3,7 @@ import { Link } from 'react-router-dom';
 import { MapPin, Search, ThumbsUp } from 'lucide-react';
 import { DashboardLayout } from '../../components/DashboardLayout.jsx';
 import { StatusBadge } from '../../components/StatusBadge.jsx';
+import { SlaBadge } from '../../components/SlaBadge.jsx';
 import { EmptyState, ErrorBanner, LoadingSkeleton } from '../../components/StateFeedback.jsx';
 import { useAppState } from '../../context/AppStateContext.jsx';
 import { authorityReportsApi, categoriesApi } from '../../services/civicService.js';
@@ -238,6 +239,7 @@ export function AuthorityQueuePage() {
                     {report.reference}
                   </span>
                   <StatusBadge status={report.status} />
+                  <SlaBadge report={report} />
                   <span className="text-[#64748B] dark:text-[#A6B4BF]">{report.category}</span>
                 </div>
 

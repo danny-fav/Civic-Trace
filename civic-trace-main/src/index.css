@@ -38,3 +38,52 @@
     }
   }
 }
+
+/* Real Leaflet maps (Explore, Submit, Edit) */
+.leaflet-container {
+  position: relative;
+  z-index: 0;
+  isolation: isolate;
+  font-family: inherit;
+  background: #E2E8F0;
+}
+.dark .leaflet-container {
+  background: #101820;
+}
+.civic-map-marker,
+.civic-map-cluster,
+.civic-location-pin {
+  background: transparent;
+  border: 0;
+}
+.leaflet-marker-icon:focus-visible {
+  outline: 2px solid #168C83;
+  outline-offset: 3px;
+  border-radius: 9999px;
+}
+.dark .leaflet-marker-icon:focus-visible {
+  outline-color: #35B8A9;
+}
+.dark .leaflet-bar a {
+  background: #192630;
+  color: #F2F6F8;
+  border-bottom-color: #30414D;
+}
+.dark .leaflet-bar a:hover {
+  background: #101820;
+}
+.dark .leaflet-control-attribution {
+  background: rgba(25, 38, 48, 0.85);
+  color: #A6B4BF;
+}
+.dark .leaflet-control-attribution a {
+  color: #35B8A9;
+}
+.dark .leaflet-tooltip {
+  background: #192630;
+  color: #F2F6F8;
+  border-color: #30414D;
+}
+.dark .leaflet-tooltip-top:before {
+  border-top-color: #30414D;
+}

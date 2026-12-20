@@ -1,0 +1,9 @@
+User-agent: *
+Allow: /
+Disallow: /admin
+Disallow: /authority
+Disallow: /dashboard
+Disallow: /onboarding
+Disallow: /reset-password
+
+Sitemap: https://civictrace.ng/sitemap.xml

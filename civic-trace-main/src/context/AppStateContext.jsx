@@ -1,8 +1,9 @@
-import { createContext, useContext, useMemo, useState, useCallback, useEffect } from 'react';
+import { createContext, useContext, useState, useCallback, useEffect } from 'react';
 import {
   getCsrfToken,
   authApi,
   reportsApi,
+  notificationsApi,
   setRefreshAuthHandler,
 } from '../services/civicService.js';
 
@@ -26,9 +27,21 @@ export function AppStateProvider({ children }) {
   const [currentUser, setCurrentUser] = useState(null);
   const [isAuthLoading, setIsAuthLoading] = useState(true);
   const [authError, setAuthError] = useState(null);
-  const [notifications, setNotifications] = useState([]);
+  const [unreadCount, setUnreadCount] = useState(0);
 
   const isAuthenticated = Boolean(accessToken && currentUser);
+
+  // Register the automatic refresh handler used by the API client on 401.
+  // Keeps the in-memory access token fresh without exposing it elsewhere.
+  useEffect(() => {
+    setRefreshAuthHandler(async () => {
+      const csrfToken = await getCsrfToken();
+      const data = await authApi.refresh(csrfToken);
+      setAccessToken(data.access);
+      return data.access;
+    });
+    return () => setRefreshAuthHandler(null);
+  }, []);
 
   /**
    * Session restoration on application startup.
@@ -55,6 +68,7 @@ export function AppStateProvider({ children }) {
       // an expired one, so no banner is shown.
       setAccessToken(null);
       setCurrentUser(null);
+      setUnreadCount(0);
       setAuthError(null);
     } finally {
       setIsAuthLoading(false);
@@ -78,6 +92,7 @@ export function AppStateProvider({ children }) {
       } catch (err) {
         setAccessToken(null);
         setCurrentUser(null);
+        setUnreadCount(0);
         setAuthError(
           err.status === 400 || err.status === 401
             ? 'Invalid email or password.'
@@ -96,6 +111,9 @@ export function AppStateProvider({ children }) {
           email: credentials.email,
           password: credentials.password,
           password_confirm: credentials.confirmPassword,
+          name: credentials.fullName ?? credentials.name ?? '',
+          state: credentials.state ?? '',
+          lga: credentials.lga ?? '',
         });
         setAuthError(null);
         return { success: true, ...data };
@@ -122,17 +140,61 @@ export function AppStateProvider({ children }) {
       } finally {
         setAccessToken(null);
         setCurrentUser(null);
+        setUnreadCount(0);
         setAuthError(null);
       }
     },
     [accessToken]
   );
 
+  /**
+   * Fetch the authoritative unread notification count from the backend.
+   * Fails quietly (returns null) so background polling never disrupts UI.
+   */
+  const refreshUnreadCount = useCallback(async () => {
+    if (!accessToken) {
+      setUnreadCount(0);
+      return 0;
+    }
+    try {
+      const data = await notificationsApi.unreadCount(accessToken);
+      const count = Number.isFinite(data?.unread_count) ? data.unread_count : 0;
+      setUnreadCount(count);
+      return count;
+    } catch {
+      return null;
+    }
+  }, [accessToken]);
+
+  // Load unread count when auth becomes available, refresh on focus and
+  // every 60 seconds while signed in.
+  useEffect(() => {
+    if (!isAuthenticated) {
+      setUnreadCount(0);
+      return undefined;
+    }
+    refreshUnreadCount();
+    const intervalId = window.setInterval(refreshUnreadCount, 60000);
+    const handleFocus = () => refreshUnreadCount();
+    window.addEventListener('focus', handleFocus);
+    return () => {
+      window.clearInterval(intervalId);
+      window.removeEventListener('focus', handleFocus);
+    };
+  }, [isAuthenticated, refreshUnreadCount]);
+
   const updateProfile = useCallback(
     async (updates) => {
       const data = await authApi.meUpdate(updates, accessToken);
       setCurrentUser(data);
       return data;
+    },
+    [accessToken]
+  );
+
+  const changePassword = useCallback(
+    async (payload) => {
+      return authApi.changePassword(payload, accessToken);
     },
     [accessToken]
   );
@@ -145,14 +207,9 @@ export function AppStateProvider({ children }) {
     [accessToken]
   );
 
-  const unreadCount = useMemo(
-    () => notifications.filter((n) => !n.read).length,
-    [notifications]
-  );
-
   const value = {
-    notifications,
     unreadCount,
+    refreshUnreadCount,
     currentUser,
     accessToken,
     isAuthenticated,
@@ -162,6 +219,7 @@ export function AppStateProvider({ children }) {
     register,
     logout,
     updateProfile,
+    changePassword,
     toggleSupportReport,
   };
 

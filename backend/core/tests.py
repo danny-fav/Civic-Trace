@@ -10,6 +10,7 @@ from urllib.parse import urlparse
 
 from django.conf import settings
 from django.contrib.auth import get_user_model
+from django.core import mail
 from django.core.cache import cache
 from django.core.files.storage import default_storage
 from django.db import IntegrityError, OperationalError
@@ -21,15 +22,21 @@ from rest_framework.test import APIClient
 
 from core.models import (
     Category,
+    Notification,
     Organization,
+    OrganizationClaimRequest,
+    PasswordResetToken,
     Report,
     ReportComment,
     ReportCounter,
     ReportFlag,
+    ReportModerationEvent,
     ReportPhoto,
+    ReportResolutionPhoto,
     ReportStatusHistory,
     ReportSupport,
     User,
+    UserOrganizationHistory,
     UserRoleHistory,
     UserStatusHistory,
 )
@@ -183,6 +190,9 @@ class RegistrationTests(TestCase):
             "email": "newuser@example.com",
             "password": "SecurePass123!",
             "password_confirm": "SecurePass123!",
+            "name": "Amina Bello",
+            "state": "Lagos State",
+            "lga": "Ikeja",
         }
         cache.clear()
 
@@ -1307,6 +1317,9 @@ class ThrottlingTests(TestCase):
                     "email": f"throttle_user_{i}@example.com",
                     "password": "SecurePass123!",
                     "password_confirm": "SecurePass123!",
+                    "name": "Throttle User",
+                    "state": "Lagos State",
+                    "lga": "Ikeja",
                 },
                 format="json",
             )
@@ -1318,6 +1331,9 @@ class ThrottlingTests(TestCase):
                 "email": "throttle_user_6@example.com",
                 "password": "SecurePass123!",
                 "password_confirm": "SecurePass123!",
+                "name": "Throttle User",
+                "state": "Lagos State",
+                "lga": "Ikeja",
             },
             format="json",
         )
@@ -7693,3 +7709,2955 @@ class AdminOrganizationApprovalTests(TestCase):
 
 
 
+
+
+class NotificationCreationTests(_ReportFixtureMixin, TestCase):
+    """Notifications are created on status changes, comments, and assignment."""
+
+    def test_authority_status_change_notifies_reporter(self):
+        self.client.force_authenticate(user=self.auth_user)
+        response = self.client.patch(
+            reverse("authority_report_status_update", args=[self.report.id]),
+            data={"new_status": "Under Review", "reason": "Looking into it"},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+        notification = Notification.objects.get(recipient=self.resident_user)
+        self.assertEqual(notification.kind, Notification.KIND_STATUS_CHANGE)
+        self.assertEqual(notification.report_id, self.report.id)
+        self.assertIn(self.report.reference, notification.title)
+        self.assertIn("Under Review", notification.title)
+        self.assertIn("Looking into it", notification.body)
+        self.assertIsNone(notification.read_at)
+        # Actor and unrelated users receive nothing.
+        self.assertFalse(
+            Notification.objects.filter(recipient=self.auth_user).exists()
+        )
+        self.assertFalse(
+            Notification.objects.filter(recipient=self.other_resident).exists()
+        )
+
+    def test_admin_status_change_notifies_reporter(self):
+        self.client.force_authenticate(user=self.admin_user)
+        response = self.client.patch(
+            reverse("admin_report_status_update", args=[self.report.id]),
+            data={
+                "new_status": "Needs Information",
+                "reason": "Please add a clearer photo.",
+            },
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        notification = Notification.objects.get(recipient=self.resident_user)
+        self.assertEqual(notification.kind, Notification.KIND_STATUS_CHANGE)
+        self.assertIn("Please add a clearer photo.", notification.body)
+
+    def test_rejected_transition_creates_no_notification(self):
+        self.client.force_authenticate(user=self.auth_user)
+        response = self.client.patch(
+            reverse("authority_report_status_update", args=[self.report.id]),
+            data={"new_status": "Resolved"},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertFalse(Notification.objects.exists())
+
+    def test_comment_notifies_reporter_not_author(self):
+        self.client.force_authenticate(user=self.other_resident)
+        response = self.client.post(
+            reverse("report_comments_list_create", args=[self.report.id]),
+            data={"body": "Any update on this?"},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+
+        notification = Notification.objects.get(recipient=self.resident_user)
+        self.assertEqual(notification.kind, Notification.KIND_COMMENT)
+        self.assertIn(self.report.reference, notification.title)
+        self.assertIn("Any update on this?", notification.body)
+        self.assertFalse(
+            Notification.objects.filter(recipient=self.other_resident).exists()
+        )
+
+    def test_reporter_commenting_on_own_report_creates_no_notification(self):
+        self.client.force_authenticate(user=self.resident_user)
+        response = self.client.post(
+            reverse("report_comments_list_create", args=[self.report.id]),
+            data={"body": "Adding more context."},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertFalse(Notification.objects.exists())
+
+    def test_long_comment_body_is_truncated(self):
+        self.client.force_authenticate(user=self.other_resident)
+        long_body = "x" * 300
+        response = self.client.post(
+            reverse("report_comments_list_create", args=[self.report.id]),
+            data={"body": long_body},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        notification = Notification.objects.get(recipient=self.resident_user)
+        self.assertLessEqual(len(notification.body), 166)
+        self.assertIn('..."', notification.body)
+
+    def test_assignment_notifies_active_org_authority_users(self):
+        org_b = Organization.objects.create(
+            name="Org B", code="ORGB", state="Lagos State"
+        )
+        active_b = User.objects.create_user(
+            email="authority-b@example.com", password="SecurePass123!"
+        )
+        active_b.role = User.ROLE_AUTHORITY
+        active_b.organization = org_b
+        active_b.save()
+        inactive_b = User.objects.create_user(
+            email="inactive-b@example.com", password="SecurePass123!"
+        )
+        inactive_b.role = User.ROLE_AUTHORITY
+        inactive_b.organization = org_b
+        inactive_b.is_active = False
+        inactive_b.save()
+
+        self.client.force_authenticate(user=self.admin_user)
+        response = self.client.patch(
+            reverse("admin_report_assignment", args=[self.report.id]),
+            data={"organization": org_b.id},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertTrue(
+            Notification.objects.filter(
+                recipient=active_b, kind=Notification.KIND_ASSIGNMENT
+            ).exists()
+        )
+        self.assertFalse(
+            Notification.objects.filter(recipient=inactive_b).exists()
+        )
+        # Original org's authority user is not notified about reassignment.
+        self.assertFalse(
+            Notification.objects.filter(recipient=self.auth_user).exists()
+        )
+
+    def test_reassigning_to_same_org_creates_no_duplicate_notification(self):
+        self.client.force_authenticate(user=self.admin_user)
+        response = self.client.patch(
+            reverse("admin_report_assignment", args=[self.report.id]),
+            data={"organization": self.org_a.id},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertFalse(Notification.objects.exists())
+
+
+class NotificationEndpointTests(_ReportFixtureMixin, TestCase):
+    """Tests for notification list, unread count, mark-read, and read-all."""
+
+    def _list_url(self):
+        return reverse("notifications_list")
+
+    def _unread_url(self):
+        return reverse("notifications_unread_count")
+
+    def _read_url(self, notification_id):
+        return reverse("notification_mark_read", args=[notification_id])
+
+    def _read_all_url(self):
+        return reverse("notifications_read_all")
+
+    def _create(self, recipient, read=False, title="Report update"):
+        from django.utils import timezone
+
+        return Notification.objects.create(
+            recipient=recipient,
+            kind=Notification.KIND_STATUS_CHANGE,
+            report=self.report,
+            title=title,
+            body="Details.",
+            read_at=timezone.now() if read else None,
+        )
+
+    def test_endpoints_require_authentication(self):
+        notification = self._create(self.resident_user)
+        self.assertEqual(self.client.get(self._list_url()).status_code, 401)
+        self.assertEqual(self.client.get(self._unread_url()).status_code, 401)
+        self.assertEqual(
+            self.client.post(self._read_url(notification.id)).status_code, 401
+        )
+        self.assertEqual(self.client.post(self._read_all_url()).status_code, 401)
+
+    def test_list_is_scoped_to_recipient(self):
+        own = self._create(self.resident_user, title="Mine")
+        self._create(self.other_resident, title="Theirs")
+
+        self.client.force_authenticate(user=self.resident_user)
+        response = self.client.get(self._list_url())
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        data = response.json()
+        self.assertEqual(data["count"], 1)
+        self.assertEqual(data["unread_count"], 1)
+        self.assertEqual(data["results"][0]["id"], own.id)
+        result = data["results"][0]
+        self.assertEqual(result["kind"], Notification.KIND_STATUS_CHANGE)
+        self.assertEqual(result["report_id"], self.report.id)
+        self.assertEqual(result["report_reference"], self.report.reference)
+        self.assertEqual(result["report_title"], self.report.title)
+        self.assertFalse(result["is_read"])
+        self.assertNotIn("recipient", result)
+
+    def test_list_orders_newest_first_and_paginates(self):
+        first = self._create(self.resident_user, title="First")
+        second = self._create(self.resident_user, title="Second")
+        self.client.force_authenticate(user=self.resident_user)
+        response = self.client.get(self._list_url())
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        results = response.json()["results"]
+        self.assertEqual(results[0]["id"], second.id)
+        self.assertEqual(results[1]["id"], first.id)
+
+    def test_list_unread_filter(self):
+        unread = self._create(self.resident_user, title="Unread")
+        self._create(self.resident_user, read=True, title="Read")
+        self.client.force_authenticate(user=self.resident_user)
+        response = self.client.get(self._list_url(), {"unread": "1"})
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        data = response.json()
+        self.assertEqual(data["count"], 1)
+        self.assertEqual(data["results"][0]["id"], unread.id)
+        self.assertEqual(data["unread_count"], 1)
+
+    def test_unread_count_endpoint(self):
+        self._create(self.resident_user)
+        self._create(self.resident_user)
+        self._create(self.resident_user, read=True)
+        self._create(self.other_resident)
+        self.client.force_authenticate(user=self.resident_user)
+        response = self.client.get(self._unread_url())
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.json()["unread_count"], 2)
+
+    def test_mark_read_is_idempotent_and_returns_count(self):
+        notification = self._create(self.resident_user)
+        self.client.force_authenticate(user=self.resident_user)
+
+        first = self.client.post(self._read_url(notification.id))
+        self.assertEqual(first.status_code, status.HTTP_200_OK)
+        self.assertTrue(first.json()["notification"]["is_read"])
+        self.assertEqual(first.json()["unread_count"], 0)
+        notification.refresh_from_db()
+        first_read_at = notification.read_at
+        self.assertIsNotNone(first_read_at)
+
+        second = self.client.post(self._read_url(notification.id))
+        self.assertEqual(second.status_code, status.HTTP_200_OK)
+        self.assertEqual(second.json()["unread_count"], 0)
+        notification.refresh_from_db()
+        self.assertEqual(notification.read_at, first_read_at)
+
+    def test_mark_read_other_users_notification_returns_404(self):
+        notification = self._create(self.other_resident)
+        self.client.force_authenticate(user=self.resident_user)
+        response = self.client.post(self._read_url(notification.id))
+        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+        notification.refresh_from_db()
+        self.assertIsNone(notification.read_at)
+
+    def test_mark_read_unknown_returns_404(self):
+        self.client.force_authenticate(user=self.resident_user)
+        response = self.client.post(self._read_url(999999))
+        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+
+    def test_read_all_marks_only_own_unread_notifications(self):
+        n1 = self._create(self.resident_user)
+        n2 = self._create(self.resident_user)
+        already_read = self._create(self.resident_user, read=True)
+        other = self._create(self.other_resident)
+        original_read_at = already_read.read_at
+
+        self.client.force_authenticate(user=self.resident_user)
+        response = self.client.post(self._read_all_url())
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.json(), {"updated": 2, "unread_count": 0})
+
+        for notification in (n1, n2):
+            notification.refresh_from_db()
+            self.assertIsNotNone(notification.read_at)
+        already_read.refresh_from_db()
+        self.assertEqual(already_read.read_at, original_read_at)
+        other.refresh_from_db()
+        self.assertIsNone(other.read_at)
+
+
+class AdminCategoryManagementTests(TestCase):
+    """Tests for admin category listing and PATCH /api/v1/categories/<id>/."""
+
+    def setUp(self):
+        self.client = APIClient()
+        self.list_url = reverse("category_list_create")
+        self.admin_user = User.objects.create_superuser(
+            email="admin@example.com", password="SuperSecret123!"
+        )
+        self.resident_user = User.objects.create_user(
+            email="resident@example.com", password="SecurePass123!"
+        )
+        self.authority_user = User.objects.create_user(
+            email="authority@example.com", password="SecurePass123!"
+        )
+        self.authority_user.role = "authority"
+        self.authority_user.save()
+        self.active_category = Category.objects.create(
+            name="Roads and potholes",
+            slug="roads",
+            description="Potholes and washed-out carriageways.",
+            sla_hours=48,
+            is_active=True,
+            lead_agency="LSPWC",
+        )
+        self.inactive_category = Category.objects.create(
+            name="Street lighting",
+            slug="lighting",
+            description="Broken street lamps.",
+            sla_hours=72,
+            is_active=False,
+            lead_agency="LSEB",
+        )
+
+    def _detail_url(self, category_id):
+        return reverse("category_detail_edit", args=[category_id])
+
+    def test_admin_list_include_inactive(self):
+        self.client.force_authenticate(user=self.admin_user)
+        response = self.client.get(self.list_url, {"include_inactive": "1"})
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        data = response.json()
+        self.assertEqual(len(data), 2)
+        self.assertEqual(
+            {item["slug"] for item in data}, {"roads", "lighting"}
+        )
+        self.assertIn("id", data[0])
+
+    def test_admin_list_defaults_to_active(self):
+        self.client.force_authenticate(user=self.admin_user)
+        response = self.client.get(self.list_url)
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(response.json()), 1)
+
+    def test_non_admin_cannot_include_inactive(self):
+        response = self.client.get(self.list_url, {"include_inactive": "1"})
+        self.assertEqual(len(response.json()), 1)
+        self.client.force_authenticate(user=self.resident_user)
+        response = self.client.get(self.list_url, {"include_inactive": "1"})
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(response.json()), 1)
+
+    def test_admin_can_edit_all_category_fields(self):
+        self.client.force_authenticate(user=self.admin_user)
+        response = self.client.patch(
+            self._detail_url(self.active_category.id),
+            data={
+                "name": "Roads, potholes and bridges",
+                "description": "Updated scope description.",
+                "sla_hours": 24,
+                "lead_agency": "LSPWC / FERMA",
+                "is_active": True,
+            },
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        data = response.json()
+        self.assertEqual(data["id"], self.active_category.id)
+        self.assertEqual(data["slug"], "roads")
+        self.assertEqual(data["name"], "Roads, potholes and bridges")
+        self.assertEqual(data["sla_hours"], 24)
+        self.assertEqual(data["lead_agency"], "LSPWC / FERMA")
+
+        self.active_category.refresh_from_db()
+        self.assertEqual(
+            self.active_category.name, "Roads, potholes and bridges"
+        )
+        self.assertEqual(self.active_category.sla_hours, 24)
+        self.assertEqual(self.active_category.lead_agency, "LSPWC / FERMA")
+
+    def test_admin_can_deactivate_and_reactivate_category(self):
+        self.client.force_authenticate(user=self.admin_user)
+        response = self.client.patch(
+            self._detail_url(self.active_category.id),
+            data={"is_active": False},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertFalse(response.json()["is_active"])
+
+        public_response = self.client.get(self.list_url)
+        self.assertEqual(public_response.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(public_response.json()), 0)
+
+        reactivate = self.client.patch(
+            self._detail_url(self.inactive_category.id),
+            data={"is_active": True},
+            format="json",
+        )
+        self.assertEqual(reactivate.status_code, status.HTTP_200_OK)
+        self.assertTrue(reactivate.json()["is_active"])
+        public_response = self.client.get(self.list_url)
+        self.assertEqual(len(public_response.json()), 1)
+        self.assertEqual(public_response.json()[0]["slug"], "lighting")
+
+    def test_patch_ignores_slug_and_preserves_it(self):
+        self.client.force_authenticate(user=self.admin_user)
+        response = self.client.patch(
+            self._detail_url(self.active_category.id),
+            data={"slug": "changed", "name": "Roads and bridges"},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.json()["slug"], "roads")
+        self.active_category.refresh_from_db()
+        self.assertEqual(self.active_category.slug, "roads")
+
+    def test_patch_validation_errors(self):
+        self.client.force_authenticate(user=self.admin_user)
+        duplicate = self.client.patch(
+            self._detail_url(self.active_category.id),
+            data={"name": "Street lighting"},
+            format="json",
+        )
+        self.assertEqual(duplicate.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("name", duplicate.json())
+
+        too_short = self.client.patch(
+            self._detail_url(self.active_category.id),
+            data={"name": "ab"},
+            format="json",
+        )
+        self.assertEqual(too_short.status_code, status.HTTP_400_BAD_REQUEST)
+
+        bad_sla = self.client.patch(
+            self._detail_url(self.active_category.id),
+            data={"sla_hours": 0},
+            format="json",
+        )
+        self.assertEqual(bad_sla.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("sla_hours", bad_sla.json())
+
+    def test_same_name_is_allowed_for_own_category(self):
+        self.client.force_authenticate(user=self.admin_user)
+        response = self.client.patch(
+            self._detail_url(self.active_category.id),
+            data={"name": "ROADS AND POTHHOLES", "sla_hours": 36},
+            format="json",
+        )
+        # Different spelling is allowed and updated.
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+    def test_patch_permissions_and_unknown_category(self):
+        url = self._detail_url(self.active_category.id)
+        self.assertEqual(
+            self.client.patch(url, data={"is_active": False}, format="json").status_code,
+            status.HTTP_401_UNAUTHORIZED,
+        )
+        self.client.force_authenticate(user=self.resident_user)
+        self.assertEqual(
+            self.client.patch(url, data={"is_active": False}, format="json").status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+        self.client.force_authenticate(user=self.authority_user)
+        self.assertEqual(
+            self.client.patch(url, data={"is_active": False}, format="json").status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+        self.client.force_authenticate(user=self.admin_user)
+        self.assertEqual(
+            self.client.patch(
+                self._detail_url(999999), data={"is_active": False}, format="json"
+            ).status_code,
+            status.HTTP_404_NOT_FOUND,
+        )
+
+
+class FlagModerationTests(_ReportFixtureMixin, TestCase):
+    """Tests for PATCH /api/v1/admin/reports/flags/<id>/."""
+
+    def _create_flag(self, user=None, reason="spam"):
+        return ReportFlag.objects.create(
+            report=self.report,
+            user=user or self.other_resident,
+            reason=reason,
+        )
+
+    def _url(self, flag_id):
+        return reverse("admin_report_flag_decision", args=[flag_id])
+
+    def test_resolve_flag_records_decision_and_audit(self):
+        flag = self._create_flag()
+        self.client.force_authenticate(user=self.admin_user)
+        response = self.client.patch(
+            self._url(flag.id),
+            data={"status": "resolved", "note": "Confirmed policy breach."},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        data = response.json()
+        self.assertEqual(data["status"], "resolved")
+        self.assertEqual(data["resolution_note"], "Confirmed policy breach.")
+        self.assertEqual(data["resolved_by_label"], "Platform administrator")
+        self.assertIsNotNone(data["resolved_at"])
+        self.assertFalse(data["report_is_hidden"])
+
+        flag.refresh_from_db()
+        self.assertEqual(flag.status, "resolved")
+        self.assertEqual(flag.resolved_by, self.admin_user)
+        self.report.refresh_from_db()
+        self.assertFalse(self.report.is_hidden)
+
+        event = ReportModerationEvent.objects.get(flag=flag)
+        self.assertEqual(event.action, "flag_resolved")
+        self.assertEqual(event.actor, self.admin_user)
+        self.assertEqual(event.note, "Confirmed policy breach.")
+        self.assertFalse(Notification.objects.exists())
+
+    def test_dismiss_flag_records_decision_and_audit(self):
+        flag = self._create_flag(reason="duplicate")
+        self.client.force_authenticate(user=self.admin_user)
+        response = self.client.patch(
+            self._url(flag.id),
+            data={"status": "dismissed", "note": "Not a duplicate."},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.json()["status"], "dismissed")
+        event = ReportModerationEvent.objects.get(flag=flag)
+        self.assertEqual(event.action, "flag_dismissed")
+        self.report.refresh_from_db()
+        self.assertFalse(self.report.is_hidden)
+
+    def test_resolve_with_hide_report_hides_and_notifies(self):
+        flag = self._create_flag(reason="abusive")
+        self.client.force_authenticate(user=self.admin_user)
+        response = self.client.patch(
+            self._url(flag.id),
+            data={
+                "status": "resolved",
+                "note": "Abusive content hidden.",
+                "hide_report": True,
+            },
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertTrue(response.json()["report_is_hidden"])
+
+        self.report.refresh_from_db()
+        self.assertTrue(self.report.is_hidden)
+        self.assertIsNotNone(self.report.hidden_at)
+        self.assertEqual(self.report.hidden_by, self.admin_user)
+
+        actions = set(
+            ReportModerationEvent.objects.filter(report=self.report).values_list(
+                "action", flat=True
+            )
+        )
+        self.assertEqual(actions, {"flag_resolved", "report_hidden"})
+
+        notification = Notification.objects.get(recipient=self.resident_user)
+        self.assertEqual(notification.kind, Notification.KIND_MODERATION)
+        self.assertEqual(notification.report, self.report)
+        self.assertIn(self.report.reference, notification.title)
+
+        # Hidden report disappears from public detail/list and authority feeds.
+        self.client.force_authenticate(user=None)
+        self.assertEqual(
+            self.client.get(
+                reverse("report_detail_edit", args=[self.report.id])
+            ).status_code,
+            status.HTTP_404_NOT_FOUND,
+        )
+        self.assertEqual(
+            self.client.get(reverse("report_list_create")).json()["count"], 0
+        )
+        self.client.force_authenticate(user=self.other_resident)
+        self.assertEqual(
+            self.client.get(
+                reverse("report_detail_edit", args=[self.report.id])
+            ).status_code,
+            status.HTTP_404_NOT_FOUND,
+        )
+        self.client.force_authenticate(user=self.auth_user)
+        self.assertEqual(
+            self.client.get(reverse("authority_reports_list")).json()["count"], 0
+        )
+        self.assertEqual(
+            self.client.patch(
+                reverse("authority_report_status_update", args=[self.report.id]),
+                data={"new_status": "Under Review"},
+                format="json",
+            ).status_code,
+            status.HTTP_404_NOT_FOUND,
+        )
+
+        # Admin and the reporter can still open the hidden report.
+        self.client.force_authenticate(user=self.admin_user)
+        self.assertEqual(
+            self.client.get(
+                reverse("report_detail_edit", args=[self.report.id])
+            ).status_code,
+            status.HTTP_200_OK,
+        )
+        self.client.force_authenticate(user=self.resident_user)
+        detail = self.client.get(
+            reverse("report_detail_edit", args=[self.report.id])
+        )
+        self.assertEqual(detail.status_code, status.HTTP_200_OK)
+        self.assertTrue(detail.json()["is_hidden"])
+
+    def test_dismissed_flag_cannot_hide_report(self):
+        flag = self._create_flag()
+        self.client.force_authenticate(user=self.admin_user)
+        response = self.client.patch(
+            self._url(flag.id),
+            data={"status": "dismissed", "hide_report": True},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("hide_report", response.json())
+        flag.refresh_from_db()
+        self.assertEqual(flag.status, "pending")
+        self.assertFalse(ReportModerationEvent.objects.exists())
+
+    def test_decision_idempotent_and_final(self):
+        flag = self._create_flag()
+        self.client.force_authenticate(user=self.admin_user)
+        first = self.client.patch(
+            self._url(flag.id),
+            data={"status": "resolved", "note": "First decision."},
+            format="json",
+        )
+        self.assertEqual(first.status_code, status.HTTP_200_OK)
+        repeat = self.client.patch(
+            self._url(flag.id),
+            data={"status": "resolved", "note": "Repeated."},
+            format="json",
+        )
+        self.assertEqual(repeat.status_code, status.HTTP_200_OK)
+        self.assertEqual(repeat.json()["resolution_note"], "First decision.")
+        self.assertEqual(ReportModerationEvent.objects.count(), 1)
+
+        conflict = self.client.patch(
+            self._url(flag.id),
+            data={"status": "dismissed"},
+            format="json",
+        )
+        self.assertEqual(conflict.status_code, status.HTTP_409_CONFLICT)
+        flag.refresh_from_db()
+        self.assertEqual(flag.status, "resolved")
+
+    def test_decision_permissions_and_unknown_flag(self):
+        flag = self._create_flag()
+        url = self._url(flag.id)
+        payload = {"status": "resolved"}
+        self.assertEqual(
+            self.client.patch(url, data=payload, format="json").status_code,
+            status.HTTP_401_UNAUTHORIZED,
+        )
+        self.client.force_authenticate(user=self.resident_user)
+        self.assertEqual(
+            self.client.patch(url, data=payload, format="json").status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+        self.client.force_authenticate(user=self.auth_user)
+        self.assertEqual(
+            self.client.patch(url, data=payload, format="json").status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+        self.client.force_authenticate(user=self.admin_user)
+        self.assertEqual(
+            self.client.patch(
+                self._url(999999), data=payload, format="json"
+            ).status_code,
+            status.HTTP_404_NOT_FOUND,
+        )
+
+    def test_flag_list_status_filter_and_fields(self):
+        pending_flag = self._create_flag()
+        resolved_flag = self._create_flag(user=self.resident_user, reason="duplicate")
+        resolved_flag.status = "resolved"
+        resolved_flag.resolved_by = self.admin_user
+        resolved_flag.save()
+
+        self.client.force_authenticate(user=self.admin_user)
+        pending_response = self.client.get(
+            reverse("admin_report_flags_list"), {"status": "pending"}
+        )
+        self.assertEqual(pending_response.status_code, status.HTTP_200_OK)
+        data = pending_response.json()
+        self.assertEqual(data["count"], 1)
+        result = data["results"][0]
+        self.assertEqual(result["id"], pending_flag.id)
+        self.assertEqual(result["status"], "pending")
+        self.assertIn("report_is_hidden", result)
+        self.assertIn("resolved_by_label", result)
+
+        raw = pending_response.content.decode()
+        self.assertNotIn("resident2@example.com", raw)
+        self.assertNotIn("user_id", raw.lower())
+        self.assertNotIn("flagger", raw.lower())
+
+
+class ReportVisibilityModerationTests(_ReportFixtureMixin, TestCase):
+    """Tests for report hide/restore and moderation history endpoints."""
+
+    def _visibility_url(self, report_id):
+        return reverse("admin_report_visibility_update", args=[report_id])
+
+    def test_visibility_permissions_and_validation(self):
+        url = self._visibility_url(self.report.id)
+        self.assertEqual(
+            self.client.patch(
+                url, data={"is_hidden": True}, format="json"
+            ).status_code,
+            status.HTTP_401_UNAUTHORIZED,
+        )
+        self.client.force_authenticate(user=self.resident_user)
+        self.assertEqual(
+            self.client.patch(
+                url, data={"is_hidden": True}, format="json"
+            ).status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+        self.client.force_authenticate(user=self.auth_user)
+        self.assertEqual(
+            self.client.patch(
+                url, data={"is_hidden": True}, format="json"
+            ).status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+        self.client.force_authenticate(user=self.admin_user)
+        self.assertEqual(
+            self.client.patch(url, data={}, format="json").status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+        self.assertEqual(
+            self.client.patch(
+                self._visibility_url(999999),
+                data={"is_hidden": True},
+                format="json",
+            ).status_code,
+            status.HTTP_404_NOT_FOUND,
+        )
+
+    def test_hide_and_restore_lifecycle(self):
+        self.client.force_authenticate(user=self.admin_user)
+        hide = self.client.patch(
+            self._visibility_url(self.report.id),
+            data={"is_hidden": True, "note": "Under moderation review."},
+            format="json",
+        )
+        self.assertEqual(hide.status_code, status.HTTP_200_OK)
+        self.assertTrue(hide.json()["is_hidden"])
+
+        self.report.refresh_from_db()
+        self.assertTrue(self.report.is_hidden)
+        self.assertEqual(self.report.hidden_by, self.admin_user)
+        self.assertIsNotNone(self.report.hidden_at)
+
+        event = ReportModerationEvent.objects.get(report=self.report)
+        self.assertEqual(event.action, "report_hidden")
+        self.assertEqual(event.actor, self.admin_user)
+        self.assertEqual(event.note, "Under moderation review.")
+
+        notification = Notification.objects.get(recipient=self.resident_user)
+        self.assertEqual(notification.kind, Notification.KIND_MODERATION)
+        self.assertIn("hidden", notification.title.lower())
+
+        # Public listings exclude hidden reports; admin include_hidden shows them.
+        self.client.force_authenticate(user=None)
+        self.assertEqual(
+            self.client.get(reverse("report_list_create")).json()["count"], 0
+        )
+        self.assertEqual(
+            self.client.get(
+                reverse("report_list_create"), {"include_hidden": "1"}
+            ).json()["count"],
+            0,
+        )
+        self.client.force_authenticate(user=self.admin_user)
+        admin_listing = self.client.get(
+            reverse("report_list_create"), {"include_hidden": "1"}
+        )
+        self.assertEqual(admin_listing.status_code, status.HTTP_200_OK)
+        self.assertEqual(admin_listing.json()["count"], 1)
+        row = admin_listing.json()["results"][0]
+        self.assertTrue(row["is_hidden"])
+        self.assertEqual(row["assigned_agency_id"], self.org_a.id)
+        self.assertEqual(row["assigned_agency_name"], self.org_a.name)
+
+        # Repeating hide is idempotent: no extra events or notifications.
+        repeat = self.client.patch(
+            self._visibility_url(self.report.id),
+            data={"is_hidden": True},
+            format="json",
+        )
+        self.assertEqual(repeat.status_code, status.HTTP_200_OK)
+        self.assertEqual(ReportModerationEvent.objects.count(), 1)
+        self.assertEqual(Notification.objects.count(), 1)
+
+        restore = self.client.patch(
+            self._visibility_url(self.report.id),
+            data={"is_hidden": False, "note": "Reviewed and restored."},
+            format="json",
+        )
+        self.assertEqual(restore.status_code, status.HTTP_200_OK)
+        self.assertFalse(restore.json()["is_hidden"])
+        self.report.refresh_from_db()
+        self.assertFalse(self.report.is_hidden)
+        self.assertIsNone(self.report.hidden_at)
+        self.assertIsNone(self.report.hidden_by)
+
+        self.assertEqual(
+            ReportModerationEvent.objects.filter(
+                report=self.report, action="report_restored"
+            ).count(),
+            1,
+        )
+        self.assertEqual(
+            Notification.objects.filter(
+                recipient=self.resident_user, kind=Notification.KIND_MODERATION
+            ).count(),
+            2,
+        )
+        self.client.force_authenticate(user=None)
+        self.assertEqual(
+            self.client.get(reverse("report_list_create")).json()["count"], 1
+        )
+
+    def test_authority_list_excludes_hidden_reports(self):
+        self.report.is_hidden = True
+        self.report.save(update_fields=["is_hidden"])
+        self.client.force_authenticate(user=self.auth_user)
+        response = self.client.get(reverse("authority_reports_list"))
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.json()["count"], 0)
+
+    def test_moderation_history_endpoint_and_filters(self):
+        flag_one = ReportFlag.objects.create(
+            report=self.report, user=self.other_resident, reason="spam"
+        )
+        flag_two = ReportFlag.objects.create(
+            report=self.report, user=self.resident_user, reason="abusive"
+        )
+        self.client.force_authenticate(user=self.admin_user)
+        self.client.patch(
+            reverse("admin_report_flag_decision", args=[flag_one.id]),
+            data={"status": "resolved", "note": "Resolved note."},
+            format="json",
+        )
+        self.client.patch(
+            reverse("admin_report_flag_decision", args=[flag_two.id]),
+            data={"status": "dismissed", "note": "Dismissed note."},
+            format="json",
+        )
+        self.client.patch(
+            self._visibility_url(self.report.id),
+            data={"is_hidden": True},
+            format="json",
+        )
+
+        history_url = reverse("admin_report_moderation_history")
+        response = self.client.get(history_url)
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        data = response.json()
+        self.assertEqual(data["count"], 3)
+        self.assertEqual(data["results"][0]["action"], "report_hidden")
+        self.assertEqual(
+            data["results"][0]["actor_label"], "Platform administrator"
+        )
+        self.assertEqual(data["results"][0]["report_id"], self.report.id)
+        raw = response.content.decode()
+        self.assertNotIn("admin@example.com", raw)
+        self.assertNotIn("resident@example.com", raw)
+
+        by_flag = self.client.get(history_url, {"flag_id": flag_one.id})
+        self.assertEqual(by_flag.json()["count"], 1)
+        self.assertEqual(by_flag.json()["results"][0]["action"], "flag_resolved")
+
+        by_report = self.client.get(
+            history_url, {"report_id": self.report.id}
+        )
+        self.assertEqual(by_report.json()["count"], 3)
+
+        self.client.force_authenticate(user=self.resident_user)
+        self.assertEqual(
+            self.client.get(history_url).status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+        self.client.force_authenticate(user=self.auth_user)
+        self.assertEqual(
+            self.client.get(history_url).status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+        self.client.force_authenticate(user=None)
+        self.assertEqual(
+            self.client.get(history_url).status_code,
+            status.HTTP_401_UNAUTHORIZED,
+        )
+
+
+class AuthorityOrganizationDetailTests(_ReportFixtureMixin, TestCase):
+    """Tests for GET /api/v1/authority/organization/."""
+
+    def setUp(self):
+        super().setUp()
+        self.org_a.sectors = ["Roads", "Drainage"]
+        self.org_a.contact_email = "desk@orga.gov.ng"
+        self.org_a.contact_phone = "+2348000000000"
+        self.org_a.headquarters = "1 Works Road, Ikeja"
+        self.org_a.save()
+
+    def test_authority_gets_organization_details(self):
+        self.client.force_authenticate(user=self.auth_user)
+        response = self.client.get(reverse("authority_organization_detail"))
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        data = response.json()
+        self.assertEqual(data["id"], self.org_a.id)
+        self.assertEqual(data["name"], "Org A")
+        self.assertEqual(data["code"], "ORGA")
+        self.assertEqual(data["state"], "Lagos State")
+        self.assertEqual(data["sectors"], ["Roads", "Drainage"])
+        self.assertEqual(data["contact_email"], "desk@orga.gov.ng")
+        self.assertEqual(data["contact_phone"], "+2348000000000")
+        self.assertEqual(data["headquarters"], "1 Works Road, Ikeja")
+        self.assertEqual(data["authority_count"], 1)
+
+    def test_unassigned_authority_gets_403(self):
+        unassigned = User.objects.create_user(
+            email="loner@example.com", password="SecurePass123!"
+        )
+        unassigned.role = "authority"
+        unassigned.save()
+        self.client.force_authenticate(user=unassigned)
+        response = self.client.get(reverse("authority_organization_detail"))
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_non_authority_roles_blocked(self):
+        url = reverse("authority_organization_detail")
+        self.assertEqual(
+            self.client.get(url).status_code, status.HTTP_401_UNAUTHORIZED
+        )
+        self.client.force_authenticate(user=self.resident_user)
+        self.assertEqual(
+            self.client.get(url).status_code, status.HTTP_403_FORBIDDEN
+        )
+        self.client.force_authenticate(user=self.admin_user)
+        self.assertEqual(
+            self.client.get(url).status_code, status.HTTP_403_FORBIDDEN
+        )
+
+
+class ResolutionEvidenceUploadTests(TestCase):
+    """Tests for authority resolution evidence upload and public rendering."""
+
+    def setUp(self):
+        self.client = APIClient()
+        self.media_root = tempfile.mkdtemp(
+            prefix="civictrace_resolution_media_"
+        )
+        self._media_override = override_settings(MEDIA_ROOT=self.media_root)
+        self._media_override.enable()
+        self.addCleanup(self._media_override.disable)
+        self.addCleanup(shutil.rmtree, self.media_root, ignore_errors=True)
+
+        self.category = Category.objects.create(
+            name="Roads and potholes",
+            slug="roads",
+            description="Potholes.",
+            sla_hours=48,
+            is_active=True,
+        )
+        self.org_a = Organization.objects.create(
+            name="Org A", code="ORGA", state="Lagos State"
+        )
+        self.org_b = Organization.objects.create(
+            name="Org B", code="ORGB", state="Oyo State"
+        )
+        self.resident_user = User.objects.create_user(
+            email="resident@example.com", password="SecurePass123!"
+        )
+        self.other_resident = User.objects.create_user(
+            email="other@example.com", password="SecurePass123!"
+        )
+        self.auth_user = User.objects.create_user(
+            email="authority@example.com", password="SecurePass123!"
+        )
+        self.auth_user.role = "authority"
+        self.auth_user.organization = self.org_a
+        self.auth_user.save()
+        self.other_auth = User.objects.create_user(
+            email="authority-b@example.com", password="SecurePass123!"
+        )
+        self.other_auth.role = "authority"
+        self.other_auth.organization = self.org_b
+        self.other_auth.save()
+        self.unassigned_auth = User.objects.create_user(
+            email="authority-none@example.com", password="SecurePass123!"
+        )
+        self.unassigned_auth.role = "authority"
+        self.unassigned_auth.save()
+        self.admin_user = User.objects.create_superuser(
+            email="admin@example.com", password="SuperSecret123!"
+        )
+        self.report = Report.objects.create(
+            reference="CT-2026-0001",
+            title="Test report",
+            description="Test description.",
+            category=self.category,
+            status="In Progress",
+            priority="Normal",
+            state="Lagos State",
+            lga="Ikeja",
+            location="Test location",
+            reporter=self.resident_user,
+            assigned_agency=self.org_a,
+        )
+        self.url = reverse(
+            "authority_report_resolution_evidence_upload",
+            args=[self.report.id],
+        )
+        cache.clear()
+
+    def _create_test_image(self, format="JPEG", size=(100, 100)):
+        import io
+
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        from PIL import Image
+
+        img = Image.new("RGB", size, color="green")
+        buffer = io.BytesIO()
+        img.save(buffer, format=format)
+        buffer.seek(0)
+        return SimpleUploadedFile(
+            f"evidence.{format.lower()}",
+            buffer.read(),
+            content_type=f"image/{format.lower()}",
+        )
+
+    def _resolve_report(self):
+        self.report.status = "Resolved"
+        self.report.save(update_fields=["status", "updated_at"])
+
+    def test_upload_success_after_resolved_transition(self):
+        self.client.force_authenticate(user=self.auth_user)
+        transition = self.client.patch(
+            reverse("authority_report_status_update", args=[self.report.id]),
+            data={"new_status": "Resolved", "reason": "Pothole filled."},
+            format="json",
+        )
+        self.assertEqual(transition.status_code, status.HTTP_200_OK)
+
+        image = self._create_test_image()
+        response = self.client.post(
+            self.url,
+            data={"image": image, "caption": "Pothole repaired"},
+            format="multipart",
+        )
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        data = response.json()
+        self.assertEqual(data["caption"], "Pothole repaired")
+        self.assertIn("/resolution_photos/", data["image_url"])
+        self.assertIn("uploaded_at", data)
+
+        photo = ReportResolutionPhoto.objects.get(report=self.report)
+        self.assertEqual(photo.uploaded_by, self.auth_user)
+        self.assertEqual(photo.caption, "Pothole repaired")
+        self.assertTrue(os.path.exists(photo.image.path))
+
+    def test_upload_requires_resolved_status(self):
+        self.client.force_authenticate(user=self.auth_user)
+        image = self._create_test_image()
+        response = self.client.post(
+            self.url,
+            data={"image": image},
+            format="multipart",
+        )
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("Resolved", response.json()["detail"])
+        self.assertFalse(ReportResolutionPhoto.objects.exists())
+
+    def test_upload_permissions(self):
+        self._resolve_report()
+        image = self._create_test_image()
+        # Anonymous
+        response = self.client.post(
+            self.url, data={"image": image}, format="multipart"
+        )
+        self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+        # Resident
+        self.client.force_authenticate(user=self.resident_user)
+        response = self.client.post(
+            self.url,
+            data={"image": self._create_test_image()},
+            format="multipart",
+        )
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+        # Admin (not an authority role)
+        self.client.force_authenticate(user=self.admin_user)
+        response = self.client.post(
+            self.url,
+            data={"image": self._create_test_image()},
+            format="multipart",
+        )
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+        # Authority from another organization
+        self.client.force_authenticate(user=self.other_auth)
+        response = self.client.post(
+            self.url,
+            data={"image": self._create_test_image()},
+            format="multipart",
+        )
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+        # Authority with no organization
+        self.client.force_authenticate(user=self.unassigned_auth)
+        response = self.client.post(
+            self.url,
+            data={"image": self._create_test_image()},
+            format="multipart",
+        )
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertFalse(ReportResolutionPhoto.objects.exists())
+
+    def test_upload_hidden_unassigned_and_unknown_report(self):
+        self._resolve_report()
+        self.client.force_authenticate(user=self.auth_user)
+
+        unknown_url = reverse(
+            "authority_report_resolution_evidence_upload", args=[999999]
+        )
+        response = self.client.post(
+            unknown_url,
+            data={"image": self._create_test_image()},
+            format="multipart",
+        )
+        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+
+        self.report.is_hidden = True
+        self.report.save(update_fields=["is_hidden"])
+        response = self.client.post(
+            self.url,
+            data={"image": self._create_test_image()},
+            format="multipart",
+        )
+        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+
+        self.report.is_hidden = False
+        self.report.assigned_agency = None
+        self.report.save(update_fields=["is_hidden", "assigned_agency"])
+        response = self.client.post(
+            self.url,
+            data={"image": self._create_test_image()},
+            format="multipart",
+        )
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_upload_rejects_invalid_image(self):
+        self._resolve_report()
+        self.client.force_authenticate(user=self.auth_user)
+        from django.core.files.uploadedfile import SimpleUploadedFile
+
+        corrupt = SimpleUploadedFile(
+            "corrupt.jpg", b"not an image", content_type="image/jpeg"
+        )
+        response = self.client.post(
+            self.url,
+            data={"image": corrupt},
+            format="multipart",
+        )
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("image", response.json())
+        self.assertFalse(ReportResolutionPhoto.objects.exists())
+
+    def test_upload_max_four_photos(self):
+        self._resolve_report()
+        self.client.force_authenticate(user=self.auth_user)
+        for i in range(4):
+            response = self.client.post(
+                self.url,
+                data={"image": self._create_test_image(), "caption": f"Photo {i}"},
+                format="multipart",
+            )
+            self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+
+        response = self.client.post(
+            self.url,
+            data={"image": self._create_test_image()},
+            format="multipart",
+        )
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("Maximum", response.json()["detail"])
+        self.assertEqual(
+            ReportResolutionPhoto.objects.filter(report=self.report).count(), 4
+        )
+
+    def test_public_detail_and_timeline_expose_evidence_and_sla(self):
+        self.client.force_authenticate(user=self.auth_user)
+        self.client.patch(
+            reverse("authority_report_status_update", args=[self.report.id]),
+            data={"new_status": "Resolved", "reason": "Pothole filled."},
+            format="json",
+        )
+        image = self._create_test_image()
+        self.client.post(
+            self.url,
+            data={"image": image, "caption": "Pothole repaired"},
+            format="multipart",
+        )
+
+        # Public (unauthenticated) detail response.
+        self.client.force_authenticate(user=None)
+        detail_response = self.client.get(
+            reverse("report_detail_edit", args=[self.report.id])
+        )
+        self.assertEqual(detail_response.status_code, status.HTTP_200_OK)
+        detail = detail_response.json()
+        self.assertEqual(detail["category_sla_hours"], 48)
+        self.assertEqual(len(detail["resolution_photos"]), 1)
+        self.assertEqual(detail["resolution_photos"][0]["caption"], "Pothole repaired")
+        self.assertIn("image_url", detail["resolution_photos"][0])
+
+        timeline = detail["status_history"]
+        self.assertEqual(len(timeline), 1)
+        entry = timeline[0]
+        self.assertEqual(entry["previous_status"], "In Progress")
+        self.assertEqual(entry["new_status"], "Resolved")
+        self.assertEqual(entry["reason"], "Pothole filled.")
+        self.assertEqual(entry["actor_label"], "Authority staff")
+        self.assertIn("changed_at", entry)
+
+        raw = detail_response.content.decode()
+        self.assertNotIn("authority@example.com", raw)
+        self.assertNotIn("resident@example.com", raw)
+
+        listing = self.client.get(reverse("report_list_create"))
+        self.assertEqual(listing.status_code, status.HTTP_200_OK)
+        row = listing.json()["results"][0]
+        self.assertEqual(row["category_sla_hours"], 48)
+        self.assertIn("updated_at", row)
+
+    def test_hidden_report_evidence_not_publicly_visible(self):
+        self._resolve_report()
+        self.client.force_authenticate(user=self.auth_user)
+        self.client.post(
+            self.url,
+            data={"image": self._create_test_image(), "caption": "Evidence"},
+            format="multipart",
+        )
+        self.report.is_hidden = True
+        self.report.save(update_fields=["is_hidden"])
+        self.client.force_authenticate(user=None)
+        response = self.client.get(
+            reverse("report_detail_edit", args=[self.report.id])
+        )
+        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+
+    def test_upload_oversized_rejected(self):
+        """Resolution evidence larger than 5 MB is rejected."""
+        self._resolve_report()
+        self.client.force_authenticate(user=self.auth_user)
+        from django.core.files.uploadedfile import SimpleUploadedFile
+
+        image = SimpleUploadedFile(
+            "large.jpg",
+            b"x" * (6 * 1024 * 1024),
+            content_type="image/jpeg",
+        )
+        response = self.client.post(
+            self.url,
+            data={"image": image},
+            format="multipart",
+        )
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("image", response.json())
+        self.assertFalse(ReportResolutionPhoto.objects.exists())
+
+
+class ResidentRegistrationPhase5Tests(TestCase):
+    """Phase 5 registration collects name/state/lga and validates them."""
+
+    def setUp(self):
+        self.client = APIClient()
+        self.url = reverse("register")
+        self.valid_payload = {
+            "email": "newresident@example.com",
+            "password": "SecurePass123!",
+            "password_confirm": "SecurePass123!",
+            "name": "Amina Bello",
+            "state": "Lagos State",
+            "lga": "Ikeja",
+        }
+        cache.clear()
+
+    def test_registration_persists_name_state_lga(self):
+        response = self.client.post(self.url, self.valid_payload, format="json")
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertNotIn("access", response.json())
+        self.assertNotIn("tokens", response.json())
+        user = User.objects.get(email="newresident@example.com")
+        self.assertEqual(user.name, "Amina Bello")
+        self.assertEqual(user.state, "Lagos State")
+        self.assertEqual(user.lga, "Ikeja")
+        self.assertEqual(user.role, User.ROLE_RESIDENT)
+        self.assertIsNone(user.organization)
+        self.assertTrue(user.check_password("SecurePass123!"))
+
+    def test_registration_requires_name_state_lga(self):
+        for field in ("name", "state", "lga"):
+            payload = dict(self.valid_payload)
+            payload["email"] = f"missing_{field}@example.com"
+            payload.pop(field)
+            response = self.client.post(self.url, payload, format="json")
+            self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+            self.assertIn(field, response.json())
+
+    def test_registration_rejects_unsupported_state(self):
+        payload = dict(self.valid_payload, state="Atlantis")
+        response = self.client.post(self.url, payload, format="json")
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("state", response.json())
+        self.assertFalse(User.objects.filter(email=payload["email"]).exists())
+
+    def test_registration_rejects_lga_not_in_state(self):
+        payload = dict(self.valid_payload, state="Lagos State", lga="Port Harcourt")
+        response = self.client.post(self.url, payload, format="json")
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("lga", response.json())
+
+    def test_registration_ignores_client_role_and_organization(self):
+        org = Organization.objects.create(
+            name="Lagos Agency", code="LAG-AG", state="Lagos State", approval_status="approved"
+        )
+        payload = dict(
+            self.valid_payload,
+            email="sneaky@example.com",
+            role="admin",
+            organization=org.id,
+        )
+        response = self.client.post(self.url, payload, format="json")
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        user = User.objects.get(email="sneaky@example.com")
+        self.assertEqual(user.role, User.ROLE_RESIDENT)
+        self.assertIsNone(user.organization)
+        self.assertFalse(user.is_staff)
+        self.assertFalse(user.is_superuser)
+
+
+class PasswordResetPhase5Tests(TestCase):
+    """Password reset request/confirm and authenticated change password."""
+
+    def setUp(self):
+        self.client = APIClient()
+        self.user = User.objects.create_user(
+            email="resident@example.com",
+            password="OldSecurePass123!",
+            name="Amina Bello",
+            state="Lagos State",
+            lga="Ikeja",
+        )
+        self.request_url = reverse("password_reset_request")
+        self.confirm_url = reverse("password_reset_confirm")
+        self.change_url = reverse("change_password")
+        cache.clear()
+        mail.outbox = []
+
+    def _request_token(self, email="resident@example.com"):
+        response = self.client.post(self.request_url, {"email": email}, format="json")
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        return response
+
+    def _latest_token(self):
+        body = mail.outbox[-1].body
+        self.assertIn("/reset-password?token=", body)
+        return body.split("/reset-password?token=")[1].split()[0]
+
+    def test_unknown_email_returns_generic_message_and_sends_no_mail(self):
+        response = self._request_token("nobody@example.com")
+        self.assertIn("If an account", response.json()["detail"])
+        self.assertEqual(len(mail.outbox), 0)
+        self.assertEqual(PasswordResetToken.objects.count(), 0)
+
+    def test_known_email_returns_same_generic_message_and_sends_link(self):
+        response = self._request_token()
+        self.assertIn("If an account", response.json()["detail"])
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertEqual(mail.outbox[0].to, ["resident@example.com"])
+        token = self._latest_token()
+        self.assertTrue(PasswordResetToken.objects.exists())
+        stored = PasswordResetToken.objects.first()
+        self.assertNotEqual(stored.token_hash, token)
+        self.assertEqual(len(stored.token_hash), 64)
+
+    def test_reset_token_is_single_use(self):
+        self._request_token()
+        token = self._latest_token()
+        payload = {
+            "token": token,
+            "password": "NewSecurePass456!",
+            "password_confirm": "NewSecurePass456!",
+        }
+        first = self.client.post(self.confirm_url, payload, format="json")
+        self.assertEqual(first.status_code, status.HTTP_200_OK)
+        self.user.refresh_from_db()
+        self.assertTrue(self.user.check_password("NewSecurePass456!"))
+
+        second = self.client.post(
+            self.confirm_url,
+            {
+                "token": token,
+                "password": "AnotherSecure789!",
+                "password_confirm": "AnotherSecure789!",
+            },
+            format="json",
+        )
+        self.assertEqual(second.status_code, status.HTTP_400_BAD_REQUEST)
+        self.user.refresh_from_db()
+        self.assertTrue(self.user.check_password("NewSecurePass456!"))
+
+    def test_expired_reset_token_is_rejected(self):
+        self._request_token()
+        token = self._latest_token()
+        PasswordResetToken.objects.update(
+            expires_at=timezone.now() - timedelta(seconds=1)
+        )
+        response = self.client.post(
+            self.confirm_url,
+            {
+                "token": token,
+                "password": "NewSecurePass456!",
+                "password_confirm": "NewSecurePass456!",
+            },
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.user.refresh_from_db()
+        self.assertTrue(self.user.check_password("OldSecurePass123!"))
+
+    def test_new_reset_request_invalidates_previous_token(self):
+        self._request_token()
+        first_token = self._latest_token()
+        self._request_token()
+        second_token = self._latest_token()
+        self.assertNotEqual(first_token, second_token)
+
+        stale = self.client.post(
+            self.confirm_url,
+            {
+                "token": first_token,
+                "password": "NewSecurePass456!",
+                "password_confirm": "NewSecurePass456!",
+            },
+            format="json",
+        )
+        self.assertEqual(stale.status_code, status.HTTP_400_BAD_REQUEST)
+        fresh = self.client.post(
+            self.confirm_url,
+            {
+                "token": second_token,
+                "password": "NewSecurePass456!",
+                "password_confirm": "NewSecurePass456!",
+            },
+            format="json",
+        )
+        self.assertEqual(fresh.status_code, status.HTTP_200_OK)
+
+    def test_reset_blacklists_refresh_tokens(self):
+        RefreshToken.for_user(self.user)
+        self.assertTrue(OutstandingToken.objects.filter(user=self.user).exists())
+        self._request_token()
+        token = self._latest_token()
+        response = self.client.post(
+            self.confirm_url,
+            {
+                "token": token,
+                "password": "NewSecurePass456!",
+                "password_confirm": "NewSecurePass456!",
+            },
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertFalse(
+            OutstandingToken.objects.filter(user=self.user)
+            .exclude(blacklistedtoken__isnull=False)
+            .exists()
+        )
+
+    def test_reset_confirm_validates_password_match_and_strength(self):
+        self._request_token()
+        token = self._latest_token()
+        mismatch = self.client.post(
+            self.confirm_url,
+            {"token": token, "password": "NewSecurePass456!", "password_confirm": "Other123!"},
+            format="json",
+        )
+        self.assertEqual(mismatch.status_code, status.HTTP_400_BAD_REQUEST)
+        weak = self.client.post(
+            self.confirm_url,
+            {"token": token, "password": "123", "password_confirm": "123"},
+            format="json",
+        )
+        self.assertEqual(weak.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_change_password_requires_authentication(self):
+        response = self.client.post(
+            self.change_url,
+            {
+                "current_password": "OldSecurePass123!",
+                "new_password": "NewSecurePass456!",
+                "new_password_confirm": "NewSecurePass456!",
+            },
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+
+    def test_change_password_wrong_current_rejected(self):
+        self.client.force_authenticate(user=self.user)
+        response = self.client.post(
+            self.change_url,
+            {
+                "current_password": "WrongPass123!",
+                "new_password": "NewSecurePass456!",
+                "new_password_confirm": "NewSecurePass456!",
+            },
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("current_password", response.json())
+
+    def test_change_password_success_and_blacklists_refresh_tokens(self):
+        RefreshToken.for_user(self.user)
+        self.client.force_authenticate(user=self.user)
+        response = self.client.post(
+            self.change_url,
+            {
+                "current_password": "OldSecurePass123!",
+                "new_password": "NewSecurePass456!",
+                "new_password_confirm": "NewSecurePass456!",
+            },
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.user.refresh_from_db()
+        self.assertTrue(self.user.check_password("NewSecurePass456!"))
+        self.assertFalse(self.user.check_password("OldSecurePass123!"))
+        self.assertFalse(
+            OutstandingToken.objects.filter(user=self.user)
+            .exclude(blacklistedtoken__isnull=False)
+            .exists()
+        )
+
+    def test_change_password_rejects_same_password(self):
+        self.client.force_authenticate(user=self.user)
+        response = self.client.post(
+            self.change_url,
+            {
+                "current_password": "OldSecurePass123!",
+                "new_password": "OldSecurePass123!",
+                "new_password_confirm": "OldSecurePass123!",
+            },
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+
+class OrganizationOnboardingPhase5Tests(TestCase):
+    """Organization request/claim flow and staff-to-organization assignment."""
+
+    def setUp(self):
+        self.client = APIClient()
+        self.admin = User.objects.create_user(
+            email="admin@example.com", password="SecurePass123!", name="Admin User"
+        )
+        self.admin.role = User.ROLE_ADMIN
+        self.admin.is_staff = True
+        self.admin.save()
+        self.requester = User.objects.create_user(
+            email="requester@example.com",
+            password="SecurePass123!",
+            name="Resident Requester",
+            state="Lagos State",
+            lga="Ikeja",
+        )
+        self.other = User.objects.create_user(
+            email="other@example.com",
+            password="SecurePass123!",
+            name="Other Resident",
+            state="Lagos State",
+            lga="Ikeja",
+        )
+        self.approved_org = Organization.objects.create(
+            name="Lagos State Waste Authority",
+            code="LSWA",
+            state="Lagos State",
+            sectors=["Waste Management"],
+            approval_status="approved",
+        )
+        self.pending_org = Organization.objects.create(
+            name="Pending Works Agency",
+            code="PWA",
+            state="Lagos State",
+            sectors=["Public Works"],
+            approval_status="pending",
+        )
+        self.onboarding_url = reverse("organization_onboarding_request")
+        self.mine_url = reverse("organization_onboarding_mine")
+        self.approved_list_url = reverse("organizations_approved_list")
+        self.claims_url = reverse("admin_organization_claims_list")
+        cache.clear()
+        mail.outbox = []
+
+    def _new_org_payload(self, **overrides):
+        payload = {
+            "mode": "new",
+            "name": "Ikeja Water Board",
+            "code": "ikw-01",
+            "state": "Lagos State",
+            "sectors": ["Water Supply", "Sanitation"],
+            "contact_email": "contact@ikw.example.com",
+            "contact_phone": "+234-801-234-5678",
+            "headquarters": "Alausa, Ikeja",
+        }
+        payload.update(overrides)
+        return payload
+
+    def test_public_approved_organizations_list_contains_only_approved_safe_fields(self):
+        response = self.client.get(self.approved_list_url)
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        rows = response.json()
+        ids = [row["id"] for row in rows]
+        self.assertIn(self.approved_org.id, ids)
+        self.assertNotIn(self.pending_org.id, ids)
+        for row in rows:
+            self.assertNotIn("contact_email", row)
+            self.assertNotIn("contact_phone", row)
+            self.assertNotIn("approval_status", row)
+
+    def test_onboarding_requires_authentication(self):
+        response = self.client.post(self.onboarding_url, self._new_org_payload(), format="json")
+        self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+        response = self.client.get(self.mine_url)
+        self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+
+    def test_admin_cannot_submit_onboarding_request(self):
+        self.client.force_authenticate(user=self.admin)
+        response = self.client.post(self.onboarding_url, self._new_org_payload(), format="json")
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_resident_can_request_new_organization_pending_review(self):
+        self.client.force_authenticate(user=self.requester)
+        response = self.client.post(self.onboarding_url, self._new_org_payload(), format="json")
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        data = response.json()
+        self.assertEqual(data["code"], "IKW-01")
+        self.assertEqual(data["approval_status"], "pending")
+        org = Organization.objects.get(code="IKW-01")
+        self.assertEqual(org.submitted_by_id, self.requester.id)
+        self.assertEqual(org.state, "Lagos State")
+
+    def test_organization_request_validates_state_and_code_and_phone(self):
+        self.client.force_authenticate(user=self.requester)
+        bad_state = self.client.post(
+            self.onboarding_url, self._new_org_payload(state="Atlantis"), format="json"
+        )
+        self.assertEqual(bad_state.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("state", bad_state.json())
+
+        bad_code = self.client.post(
+            self.onboarding_url, self._new_org_payload(code="LSWA"), format="json"
+        )
+        self.assertEqual(bad_code.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("code", bad_code.json())
+
+        bad_phone = self.client.post(
+            self.onboarding_url, self._new_org_payload(contact_phone="abc"), format="json"
+        )
+        self.assertEqual(bad_phone.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("contact_phone", bad_phone.json())
+
+        dup_sectors = self.client.post(
+            self.onboarding_url,
+            self._new_org_payload(sectors=["Water Supply", "Water Supply"]),
+            format="json",
+        )
+        self.assertEqual(dup_sectors.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_onboarding_mine_scoped_to_authenticated_user(self):
+        mine_org = Organization.objects.create(
+            name="Requester Org", code="REQ-ORG", state="Lagos State", submitted_by=self.requester
+        )
+        other_org = Organization.objects.create(
+            name="Other Org", code="OTH-ORG", state="Lagos State", submitted_by=self.other
+        )
+        mine_claim = OrganizationClaimRequest.objects.create(
+            user=self.requester, organization=self.approved_org
+        )
+        other_claim = OrganizationClaimRequest.objects.create(
+            user=self.other, organization=self.approved_org
+        )
+        self.client.force_authenticate(user=self.requester)
+        response = self.client.get(self.mine_url)
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        data = response.json()
+        self.assertEqual([r["id"] for r in data["organization_requests"]], [mine_org.id])
+        self.assertNotIn(other_org.id, [r["id"] for r in data["organization_requests"]])
+        self.assertEqual([c["id"] for c in data["claim_requests"]], [mine_claim.id])
+        self.assertNotIn(other_claim.id, [c["id"] for c in data["claim_requests"]])
+
+    def test_claim_requires_approved_organization(self):
+        self.client.force_authenticate(user=self.requester)
+        response = self.client.post(
+            self.onboarding_url, {"mode": "claim", "organization": self.pending_org.id}, format="json"
+        )
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        missing = self.client.post(
+            self.onboarding_url, {"mode": "claim", "organization": 999999}, format="json"
+        )
+        self.assertEqual(missing.status_code, status.HTTP_404_NOT_FOUND)
+        self.assertFalse(OrganizationClaimRequest.objects.exists())
+
+    def test_resident_can_submit_claim_and_duplicate_pending_rejected(self):
+        self.client.force_authenticate(user=self.requester)
+        payload = {"mode": "claim", "organization": self.approved_org.id, "message": "I work here"}
+        first = self.client.post(self.onboarding_url, payload, format="json")
+        self.assertEqual(first.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(first.json()["status"], "pending")
+        self.assertEqual(first.json()["user_id"], self.requester.id)
+        duplicate = self.client.post(self.onboarding_url, payload, format="json")
+        self.assertEqual(duplicate.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_claim_decision_scoped_to_platform_admin(self):
+        claim = OrganizationClaimRequest.objects.create(
+            user=self.requester, organization=self.approved_org
+        )
+        url = reverse("admin_organization_claim_decision", args=[claim.id])
+        for actor in (self.requester,):
+            self.client.force_authenticate(user=actor)
+            response = self.client.patch(url, {"status": "approved"}, format="json")
+            self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+        anon = APIClient().patch(url, {"status": "approved"}, format="json")
+        self.assertEqual(anon.status_code, status.HTTP_401_UNAUTHORIZED)
+        claim.refresh_from_db()
+        self.assertEqual(claim.status, "pending")
+
+    def test_admin_can_list_claims_with_search_and_filters(self):
+        OrganizationClaimRequest.objects.create(
+            user=self.requester, organization=self.approved_org, message="Please approve"
+        )
+        self.client.force_authenticate(user=self.admin)
+        response = self.client.get(self.claims_url, {"status": "pending", "search": "requester"})
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        data = response.json()
+        self.assertEqual(data["count"], 1)
+        self.assertEqual(data["results"][0]["user_email"], "requester@example.com")
+        non_admin = APIClient()
+        non_admin.force_authenticate(user=self.requester)
+        forbidden = non_admin.get(self.claims_url)
+        self.assertEqual(forbidden.status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_claim_approval_promotes_resident_assigns_org_and_audits(self):
+        claim = OrganizationClaimRequest.objects.create(
+            user=self.requester, organization=self.approved_org, message="Please approve"
+        )
+        self.client.force_authenticate(user=self.admin)
+        url = reverse("admin_organization_claim_decision", args=[claim.id])
+        response = self.client.patch(url, {"status": "approved", "decision_note": "Verified"}, format="json")
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.requester.refresh_from_db()
+        self.assertEqual(self.requester.role, User.ROLE_AUTHORITY)
+        self.assertEqual(self.requester.organization_id, self.approved_org.id)
+        claim.refresh_from_db()
+        self.assertEqual(claim.status, "approved")
+        self.assertEqual(claim.reviewed_by_id, self.admin.id)
+        self.assertTrue(UserRoleHistory.objects.filter(user=self.requester, new_role="authority").exists())
+        self.assertTrue(
+            UserOrganizationHistory.objects.filter(
+                user=self.requester, new_organization=self.approved_org
+            ).exists()
+        )
+        # Decided claims are final
+        second = self.client.patch(url, {"status": "rejected"}, format="json")
+        self.assertEqual(second.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_claim_rejection_is_final_and_does_not_change_role_or_org(self):
+        claim = OrganizationClaimRequest.objects.create(
+            user=self.requester, organization=self.approved_org
+        )
+        self.client.force_authenticate(user=self.admin)
+        url = reverse("admin_organization_claim_decision", args=[claim.id])
+        response = self.client.patch(url, {"status": "rejected", "decision_note": "Not eligible"}, format="json")
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.requester.refresh_from_db()
+        self.assertEqual(self.requester.role, User.ROLE_RESIDENT)
+        self.assertIsNone(self.requester.organization_id)
+        again = self.client.patch(url, {"status": "approved"}, format="json")
+        self.assertEqual(again.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_claim_approval_rejects_user_already_in_another_organization(self):
+        other_org = Organization.objects.create(
+            name="Other Approved Org", code="OAO", state="Lagos State", approval_status="approved"
+        )
+        self.requester.role = User.ROLE_AUTHORITY
+        self.requester.organization = other_org
+        self.requester.save()
+        claim = OrganizationClaimRequest.objects.create(
+            user=self.requester, organization=self.approved_org
+        )
+        self.client.force_authenticate(user=self.admin)
+        response = self.client.patch(
+            reverse("admin_organization_claim_decision", args=[claim.id]),
+            {"status": "approved"},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.requester.refresh_from_db()
+        self.assertEqual(self.requester.organization_id, other_org.id)
+
+    def test_claim_approval_rejects_admin_claimant(self):
+        claim = OrganizationClaimRequest.objects.create(
+            user=self.admin, organization=self.approved_org
+        )
+        self.client.force_authenticate(user=self.admin)
+        response = self.client.patch(
+            reverse("admin_organization_claim_decision", args=[claim.id]),
+            {"status": "approved"},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.admin.refresh_from_db()
+        self.assertEqual(self.admin.role, User.ROLE_ADMIN)
+        self.assertIsNone(self.admin.organization_id)
+
+    def test_org_approval_records_reviewer_note_and_emails_requester(self):
+        org = Organization.objects.create(
+            name="New Request Org",
+            code="NRO",
+            state="Lagos State",
+            sectors=["Health"],
+            submitted_by=self.requester,
+            approval_status="pending",
+        )
+        self.client.force_authenticate(user=self.admin)
+        response = self.client.patch(
+            reverse("admin_organization_approval", args=[org.id]),
+            {"approval_status": "approved", "note": "Looks good"},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        org.refresh_from_db()
+        self.assertEqual(org.approval_status, "approved")
+        self.assertEqual(org.reviewed_by_id, self.admin.id)
+        self.assertEqual(org.review_note, "Looks good")
+        self.assertIsNotNone(org.reviewed_at)
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertIn("approved", mail.outbox[0].subject.lower())
+
+        detail = self.client.get(reverse("admin_organization_detail", args=[org.id]))
+        self.assertEqual(detail.status_code, status.HTTP_200_OK)
+        self.assertEqual(detail.json()["reviewed_by_name"], "Admin User")
+        self.assertEqual(detail.json()["submitted_by_email"], "requester@example.com")
+
+    def test_admin_org_detail_includes_authority_users_only(self):
+        self.requester.role = User.ROLE_AUTHORITY
+        self.requester.organization = self.approved_org
+        self.requester.save()
+        self.client.force_authenticate(user=self.admin)
+        response = self.client.get(
+            reverse("admin_organization_detail", args=[self.approved_org.id])
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        users = response.json()["authority_users"]
+        self.assertEqual([u["id"] for u in users], [self.requester.id])
+
+    def test_staff_organization_assignment_scoped_to_admin(self):
+        self.requester.role = User.ROLE_AUTHORITY
+        self.requester.save()
+        url = reverse("admin_user_organization_update", args=[self.requester.id])
+        self.client.force_authenticate(user=self.requester)
+        forbidden = self.client.patch(url, {"organization": self.approved_org.id}, format="json")
+        self.assertEqual(forbidden.status_code, status.HTTP_403_FORBIDDEN)
+        anon = APIClient().patch(url, {"organization": self.approved_org.id}, format="json")
+        self.assertEqual(anon.status_code, status.HTTP_401_UNAUTHORIZED)
+
+    def test_admin_assigns_and_unassigns_authority_staff_to_approved_org(self):
+        self.requester.role = User.ROLE_AUTHORITY
+        self.requester.save()
+        self.client.force_authenticate(user=self.admin)
+        url = reverse("admin_user_organization_update", args=[self.requester.id])
+        response = self.client.patch(url, {"organization": self.approved_org.id}, format="json")
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.json()["organization_id"], self.approved_org.id)
+        self.requester.refresh_from_db()
+        self.assertEqual(self.requester.organization_id, self.approved_org.id)
+        history = UserOrganizationHistory.objects.get(user=self.requester)
+        self.assertEqual(history.changed_by_id, self.admin.id)
+        self.assertEqual(history.new_organization_id, self.approved_org.id)
+
+        unassign = self.client.patch(url, {"organization": None}, format="json")
+        self.assertEqual(unassign.status_code, status.HTTP_200_OK)
+        self.assertIsNone(unassign.json()["organization_id"])
+        self.requester.refresh_from_db()
+        self.assertIsNone(self.requester.organization_id)
+        self.assertEqual(UserOrganizationHistory.objects.filter(user=self.requester).count(), 2)
+
+    def test_staff_assignment_rejects_non_authority_users(self):
+        self.client.force_authenticate(user=self.admin)
+        for target in (self.requester, self.admin):
+            url = reverse("admin_user_organization_update", args=[target.id])
+            response = self.client.patch(
+                url, {"organization": self.approved_org.id}, format="json"
+            )
+            self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+            target.refresh_from_db()
+            self.assertIsNone(target.organization_id)
+        self.assertFalse(UserOrganizationHistory.objects.exists())
+
+    def test_staff_assignment_rejects_pending_or_missing_org(self):
+        self.requester.role = User.ROLE_AUTHORITY
+        self.requester.save()
+        self.client.force_authenticate(user=self.admin)
+        url = reverse("admin_user_organization_update", args=[self.requester.id])
+        pending = self.client.patch(
+            url, {"organization": self.pending_org.id}, format="json"
+        )
+        self.assertEqual(pending.status_code, status.HTTP_400_BAD_REQUEST)
+        missing = self.client.patch(url, {"organization": 999999}, format="json")
+        self.assertEqual(missing.status_code, status.HTTP_400_BAD_REQUEST)
+        self.requester.refresh_from_db()
+        self.assertIsNone(self.requester.organization_id)
+
+    def test_staff_assignment_rejects_extra_fields_and_missing_target(self):
+        self.requester.role = User.ROLE_AUTHORITY
+        self.requester.save()
+        self.client.force_authenticate(user=self.admin)
+        url = reverse("admin_user_organization_update", args=[self.requester.id])
+        extra = self.client.patch(
+            url,
+            {"organization": self.approved_org.id, "role": "admin"},
+            format="json",
+        )
+        self.assertEqual(extra.status_code, status.HTTP_400_BAD_REQUEST)
+        not_found = self.client.patch(
+            reverse("admin_user_organization_update", args=[999999]),
+            {"organization": self.approved_org.id},
+            format="json",
+        )
+        self.assertEqual(not_found.status_code, status.HTTP_404_NOT_FOUND)
+
+    def test_audit_history_includes_organization_entries(self):
+        self.requester.role = User.ROLE_AUTHORITY
+        self.requester.save()
+        self.client.force_authenticate(user=self.admin)
+        self.client.patch(
+            reverse("admin_user_organization_update", args=[self.requester.id]),
+            {"organization": self.approved_org.id},
+            format="json",
+        )
+        response = self.client.get(
+            reverse("admin_user_audit_history", args=[self.requester.id])
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        entries = response.json()["history"]
+        org_entries = [e for e in entries if e.get("type") == "organization"]
+        self.assertEqual(len(org_entries), 1)
+        self.assertEqual(org_entries[0]["new_organization_name"], self.approved_org.name)
+        self.assertEqual(org_entries[0]["actor_label"], "Platform administrator")
+
+
+class ReportMapAndLocationPhase6Tests(_ReportFixtureMixin, TestCase):
+    """Phase 6: map markers, bbox filtering, live location facets, coords."""
+
+    def setUp(self):
+        super().setUp()
+        ReportCounter.objects.update_or_create(
+            year=timezone.now().year, defaults={"last_number": 100}
+        )
+        self.report.latitude = 6.5954
+        self.report.longitude = 3.3532
+        self.report.save(update_fields=["latitude", "longitude"])
+        self.abuja_report = Report.objects.create(
+            reference="CT-2026-0002",
+            title="Broken streetlight in Wuse",
+            description="Streetlight has been out for weeks.",
+            category=self.category,
+            status="Under Review",
+            priority="High",
+            state="FCT Abuja",
+            lga="Bwari",
+            location="Wuse Market Road",
+            latitude=9.0765,
+            longitude=7.3986,
+            reporter=self.resident_user,
+        )
+        self.no_coords_report = Report.objects.create(
+            reference="CT-2026-0003",
+            title="Legacy report without coordinates",
+            description="Reported before geolocation capture.",
+            category=self.category,
+            status="Submitted",
+            priority="Normal",
+            state="Lagos State",
+            lga="Ikeja",
+            location="Old Secretariat",
+            latitude=None,
+            longitude=None,
+            reporter=self.other_resident,
+        )
+        self.hidden_report = Report.objects.create(
+            reference="CT-2026-0004",
+            title="Hidden report with coordinates",
+            description="Hidden by moderation.",
+            category=self.category,
+            status="Submitted",
+            priority="Normal",
+            state="Lagos State",
+            lga="Ikeja",
+            location="Ikeja GRA",
+            latitude=6.6,
+            longitude=3.36,
+            reporter=self.resident_user,
+            is_hidden=True,
+        )
+
+    def test_map_markers_only_include_visible_reports_with_coordinates(self):
+        response = self.client.get(reverse("report_map_markers"))
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        data = response.json()
+        ids = {m["id"] for m in data["markers"]}
+        self.assertEqual(ids, {self.report.id, self.abuja_report.id})
+        self.assertEqual(data["count"], 2)
+        self.assertEqual(data["returned"], 2)
+        self.assertFalse(data["truncated"])
+        self.assertEqual(data["limit"], 500)
+
+    def test_map_markers_apply_state_lga_status_and_search_filters(self):
+        response = self.client.get(
+            reverse("report_map_markers"), {"state": "FCT Abuja", "lga": "Bwari"}
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        ids = {m["id"] for m in response.json()["markers"]}
+        self.assertEqual(ids, {self.abuja_report.id})
+
+        status_response = self.client.get(
+            reverse("report_map_markers"), {"status": "Under Review"}
+        )
+        self.assertEqual(
+            {m["id"] for m in status_response.json()["markers"]},
+            {self.abuja_report.id},
+        )
+
+        search_response = self.client.get(
+            reverse("report_map_markers"), {"search": "streetlight"}
+        )
+        self.assertEqual(
+            {m["id"] for m in search_response.json()["markers"]},
+            {self.abuja_report.id},
+        )
+
+    def test_map_markers_bbox_filters_to_viewport(self):
+        response = self.client.get(
+            reverse("report_map_markers"),
+            {"bbox": "3.0,6.2,3.8,6.9"},
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        data = response.json()
+        self.assertEqual([m["id"] for m in data["markers"]], [self.report.id])
+
+        list_response = self.client.get(
+            reverse("report_list_create"), {"bbox": "3.0,6.2,3.8,6.9"}
+        )
+        self.assertEqual(list_response.status_code, status.HTTP_200_OK)
+        self.assertEqual(list_response.json()["count"], 1)
+        self.assertEqual(
+            [r["id"] for r in list_response.json()["results"]], [self.report.id]
+        )
+
+    def test_bbox_validation_rejects_malformed_and_inverted_bounds(self):
+        for bbox in (
+            "1,2,3",
+            "a,b,c,d",
+            "0,0,181,10",
+            "0,0,10,91",
+            "10,0,5,10",
+            "0,10,10,5",
+            "NaN,0,10,10",
+        ):
+            response = self.client.get(reverse("report_list_create"), {"bbox": bbox})
+            self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST, bbox)
+            self.assertIn("bbox", response.json())
+
+    def test_map_markers_limit_and_truncation(self):
+        response = self.client.get(reverse("report_map_markers"), {"limit": 1})
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        data = response.json()
+        self.assertEqual(data["count"], 2)
+        self.assertEqual(data["returned"], 1)
+        self.assertTrue(data["truncated"])
+        self.assertEqual(len(data["markers"]), 1)
+
+        invalid = self.client.get(reverse("report_map_markers"), {"limit": 0})
+        self.assertEqual(invalid.status_code, status.HTTP_400_BAD_REQUEST)
+        too_big = self.client.get(reverse("report_map_markers"), {"limit": 1001})
+        self.assertEqual(too_big.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_map_markers_never_expose_reporter_identity(self):
+        response = self.client.get(reverse("report_map_markers"))
+        marker = response.json()["markers"][0]
+        for field in (
+            "id",
+            "reference",
+            "title",
+            "category_name",
+            "category_slug",
+            "status",
+            "priority",
+            "state",
+            "lga",
+            "location",
+            "latitude",
+            "longitude",
+            "supporters_count",
+            "created_at",
+        ):
+            self.assertIn(field, marker)
+        self.assertNotIn("reporter", marker)
+        self.assertNotIn("reporter_email", marker)
+        self.assertNotIn("email", marker)
+
+    def test_locations_endpoint_groups_visible_reports_by_state_and_lga(self):
+        response = self.client.get(reverse("report_locations"))
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        data = response.json()
+        self.assertEqual(data["count"], 3)
+        states = {s["state"]: s for s in data["states"]}
+        self.assertEqual(set(states.keys()), {"FCT Abuja", "Lagos State"})
+        self.assertEqual(states["FCT Abuja"]["count"], 1)
+        self.assertEqual(states["FCT Abuja"]["lgas"], [{"lga": "Bwari", "count": 1}])
+        # Hidden Ikeja report is excluded; remaining Ikeja reports are 2.
+        self.assertEqual(states["Lagos State"]["count"], 2)
+        self.assertEqual(states["Lagos State"]["lgas"], [{"lga": "Ikeja", "count": 2}])
+        self.assertEqual([s["state"] for s in data["states"]], ["FCT Abuja", "Lagos State"])
+
+    def _create_payload(self, **overrides):
+        payload = {
+            "title": "Drainage blockage on major road",
+            "description": "Water has been pooling here for several days.",
+            "category": self.category.slug,
+            "state": "Lagos State",
+            "lga": "Ikeja",
+            "location": "Allen Avenue",
+            "latitude": 6.6,
+            "longitude": 3.35,
+        }
+        payload.update(overrides)
+        return payload
+
+    def test_report_create_validates_coordinate_ranges_and_completeness(self):
+        self.client.force_authenticate(user=self.resident_user)
+        url = reverse("report_list_create")
+
+        for overrides in (
+            {"latitude": 91},
+            {"longitude": -181},
+            {"latitude": 6.6, "longitude": None},
+            {"latitude": None, "longitude": 3.35},
+        ):
+            response = self.client.post(
+                url, self._create_payload(**overrides), format="json"
+            )
+            self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST, overrides)
+
+        missing_both = self._create_payload()
+        missing_both.pop("latitude")
+        missing_both.pop("longitude")
+        response = self.client.post(url, missing_both, format="json")
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertIsNone(response.json()["latitude"])
+
+        # The frontend serializes an empty pin as explicit nulls.
+        explicit_nulls = self._create_payload(latitude=None, longitude=None)
+        null_response = self.client.post(url, explicit_nulls, format="json")
+        self.assertEqual(null_response.status_code, status.HTTP_201_CREATED)
+        self.assertIsNone(null_response.json()["latitude"])
+        self.assertIsNone(null_response.json()["longitude"])
+
+        valid = self.client.post(url, self._create_payload(), format="json")
+        self.assertEqual(valid.status_code, status.HTTP_201_CREATED)
+        self.assertAlmostEqual(float(valid.json()["latitude"]), 6.6, places=4)
+
+    def test_report_edit_validates_coordinates_and_allows_clearing(self):
+        self.client.force_authenticate(user=self.resident_user)
+        url = reverse("report_detail_edit", args=[self.report.id])
+
+        # Editing one coordinate preserves the existing pair, so this is valid.
+        partial_ok = self.client.patch(url, {"latitude": 6.7}, format="json")
+        self.assertEqual(partial_ok.status_code, status.HTTP_200_OK)
+        self.assertAlmostEqual(float(partial_ok.json()["latitude"]), 6.7, places=4)
+
+        out_of_range = self.client.patch(
+            url, {"latitude": 95, "longitude": 3.35}, format="json"
+        )
+        self.assertEqual(out_of_range.status_code, status.HTTP_400_BAD_REQUEST)
+
+        cleared = self.client.patch(
+            url, {"latitude": None, "longitude": None}, format="json"
+        )
+        self.assertEqual(cleared.status_code, status.HTTP_200_OK)
+        self.assertIsNone(cleared.json()["latitude"])
+        self.assertIsNone(cleared.json()["longitude"])
+
+        # With both coordinates cleared, supplying only one is rejected.
+        self.report.refresh_from_db()
+        self.assertIsNone(self.report.latitude)
+        one_only = self.client.patch(url, {"latitude": 6.6}, format="json")
+        self.assertEqual(one_only.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Title-only edit remains valid when coordinates are absent.
+        title_only = self.client.patch(url, {"title": "Updated title"}, format="json")
+        self.assertEqual(title_only.status_code, status.HTTP_200_OK)
+
+        restored = self.client.patch(
+            url, {"latitude": 6.61, "longitude": 3.36}, format="json"
+        )
+        self.assertEqual(restored.status_code, status.HTTP_200_OK)
+        self.report.refresh_from_db()
+        self.assertAlmostEqual(float(self.report.latitude), 6.61, places=4)
+
+
+class PlatformAnalyticsPhase7Tests(_ReportFixtureMixin, TestCase):
+    """Phase 7: analytics summaries, SLA breaches, hotspots, CSV export."""
+
+    def setUp(self):
+        super().setUp()
+        self.now = timezone.now()
+        self.org_b = Organization.objects.create(
+            name="Org B", code="ORGB", state="FCT Abuja"
+        )
+        self.water = Category.objects.create(
+            name="Water and drainage",
+            slug="water",
+            description="Drainage issues.",
+            sla_hours=24,
+            is_active=True,
+        )
+        # Base report: 2h old, 48h SLA -> on track.
+        Report.objects.filter(pk=self.report.pk).update(
+            created_at=self.now - timedelta(hours=2)
+        )
+        self.late_report = Report.objects.create(
+            reference="CT-2026-0101",
+            title="Overdue refuse pile",
+            description="Refuse has not been collected.",
+            category=self.category,
+            status="In Progress",
+            priority="High",
+            state="Lagos State",
+            lga="Ikeja",
+            location="Allen Avenue",
+            reporter=self.other_resident,
+            assigned_agency=self.org_a,
+        )
+        Report.objects.filter(pk=self.late_report.pk).update(
+            created_at=self.now - timedelta(hours=60)
+        )
+        self.resolved_report = Report.objects.create(
+            reference="CT-2026-0102",
+            title="Leaking pipe fixed",
+            description="Pipe repaired.",
+            category=self.water,
+            status="Resolved",
+            priority="Normal",
+            state="FCT Abuja",
+            lga="Bwari",
+            location="Wuse Market Road",
+            reporter=self.other_resident,
+            assigned_agency=self.org_b,
+        )
+        Report.objects.filter(pk=self.resolved_report.pk).update(
+            created_at=self.now - timedelta(hours=30)
+        )
+        resolved_hist = ReportStatusHistory.objects.create(
+            report=self.resolved_report,
+            previous_status="In Progress",
+            new_status="Resolved",
+            changed_by=self.admin_user,
+            reason="Fixed",
+        )
+        ReportStatusHistory.objects.filter(pk=resolved_hist.pk).update(
+            changed_at=self.now - timedelta(hours=12)
+        )
+        self.breached_report = Report.objects.create(
+            reference="CT-2026-0103",
+            title="Late pothole repair",
+            description="Pothole repaired late.",
+            category=self.category,
+            status="Resolved",
+            priority="Normal",
+            state="FCT Abuja",
+            lga="Gwarinpa",
+            location="3rd Avenue",
+            reporter=self.other_resident,
+            assigned_agency=self.org_b,
+        )
+        Report.objects.filter(pk=self.breached_report.pk).update(
+            created_at=self.now - timedelta(hours=100)
+        )
+        breached_hist = ReportStatusHistory.objects.create(
+            report=self.breached_report,
+            previous_status="In Progress",
+            new_status="Resolved",
+            changed_by=self.admin_user,
+            reason="Fixed late",
+        )
+        ReportStatusHistory.objects.filter(pk=breached_hist.pk).update(
+            changed_at=self.now - timedelta(hours=40)
+        )
+        self.rejected_report = Report.objects.create(
+            reference="CT-2026-0104",
+            title="Duplicate pothole report",
+            description="Duplicate entry.",
+            category=self.category,
+            status="Rejected",
+            priority="Low",
+            state="Lagos State",
+            lga="Ikeja",
+            location="Allen Avenue",
+            reporter=self.resident_user,
+        )
+        ReportSupport.objects.create(report=self.report, user=self.other_resident)
+        cache.clear()
+
+    def test_admin_analytics_requires_platform_admin(self):
+        for user in (None, self.resident_user, self.auth_user):
+            self.client.force_authenticate(user=user)
+            allowed_statuses = (
+                (status.HTTP_401_UNAUTHORIZED, status.HTTP_403_FORBIDDEN)
+                if user is None
+                else (status.HTTP_403_FORBIDDEN,)
+            )
+            response = self.client.get(reverse("admin_analytics"))
+            self.assertIn(response.status_code, allowed_statuses)
+            export = self.client.get(reverse("admin_analytics_export"))
+            self.assertIn(export.status_code, allowed_statuses)
+
+    def test_admin_analytics_aggregates_totals_trends_and_sla(self):
+        self.client.force_authenticate(user=self.admin_user)
+        response = self.client.get(reverse("admin_analytics"))
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        data = response.json()
+        self.assertEqual(data["scope"], "platform")
+
+        totals = data["totals"]
+        self.assertEqual(totals["total"], 5)
+        self.assertEqual(totals["open"], 2)
+        self.assertEqual(totals["resolved"], 2)
+        self.assertEqual(totals["rejected"], 1)
+        self.assertEqual(totals["total_supporters"], 1)
+        self.assertEqual(totals["resolution_rate"], 40.0)
+
+        status_counts = {row["status"]: row["count"] for row in data["status_counts"]}
+        self.assertEqual(status_counts["Submitted"], 1)
+        self.assertEqual(status_counts["In Progress"], 1)
+        self.assertEqual(status_counts["Resolved"], 2)
+        self.assertEqual(status_counts["Rejected"], 1)
+
+        # Durations: 18h (24h SLA met) and 60h (48h SLA breached).
+        resolution = data["resolution_time"]
+        self.assertEqual(resolution["resolved_count"], 2)
+        self.assertEqual(resolution["average_hours"], 39.0)
+        self.assertEqual(resolution["median_hours"], 39.0)
+
+        sla = data["sla"]
+        self.assertEqual(sla["met"], 1)
+        self.assertEqual(sla["breached"], 1)
+        self.assertEqual(sla["overdue"], 1)
+        self.assertEqual(sla["on_track"], 1)
+        self.assertEqual(sla["closed"], 1)
+        self.assertEqual(sla["tracked"], 4)
+        self.assertEqual(sla["breach_total"], 2)
+        self.assertEqual(sla["met_rate"], 50.0)
+
+        self.assertEqual(len(data["trends"]), 6)
+        self.assertEqual(sum(item["created"] for item in data["trends"]), 5)
+        self.assertEqual(sum(item["resolved"] for item in data["trends"]), 2)
+        self.assertEqual(data["trends"][-1]["month"], self.now.strftime("%Y-%m"))
+
+        states = {row["state"]: row for row in data["hotspots"]["states"]}
+        self.assertEqual(states["Lagos State"]["count"], 3)
+        self.assertEqual(states["Lagos State"]["open"], 2)
+        self.assertEqual(states["FCT Abuja"]["count"], 2)
+        self.assertEqual(data["hotspots"]["lgas"][0]["lga"], "Ikeja")
+        self.assertEqual(data["hotspots"]["lgas"][0]["count"], 3)
+
+        categories = {row["slug"]: row for row in data["category_counts"]}
+        self.assertEqual(categories["roads"]["count"], 4)
+        self.assertEqual(categories["roads"]["resolved"], 1)
+        self.assertEqual(categories["water"]["count"], 1)
+        self.assertEqual(categories["water"]["resolved"], 1)
+        self.assertEqual(categories["water"]["average_hours"], 18.0)
+
+        serialized = str(data)
+        self.assertNotIn("resident@example.com", serialized)
+        self.assertNotIn("resident2@example.com", serialized)
+
+    def test_admin_analytics_months_query_is_bounded(self):
+        self.client.force_authenticate(user=self.admin_user)
+        clamped = self.client.get(reverse("admin_analytics"), {"months": 99})
+        self.assertEqual(clamped.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(clamped.json()["trends"]), 24)
+
+        fallback = self.client.get(reverse("admin_analytics"), {"months": "abc"})
+        self.assertEqual(fallback.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(fallback.json()["trends"]), 6)
+
+    def test_admin_analytics_csv_export(self):
+        self.client.force_authenticate(user=self.admin_user)
+        response = self.client.get(reverse("admin_analytics_export"))
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertTrue(response["Content-Type"].startswith("text/csv"))
+        self.assertIn("attachment; filename=", response["Content-Disposition"])
+        self.assertEqual(response["X-Content-Type-Options"], "nosniff")
+        text = response.content.decode("utf-8")
+        lines = [line for line in text.splitlines() if line]
+        self.assertEqual(lines[0].split(",")[0], "reference")
+        self.assertEqual(len(lines), 6)  # header + 5 reports
+        self.assertIn("CT-2026-0101", text)
+        self.assertIn("breached", text)
+        self.assertIn("met", text)
+        self.assertNotIn("resident@example.com", text)
+        self.assertNotIn("admin@example.com", text)
+
+    def test_csv_export_neutralises_formula_injection(self):
+        Report.objects.filter(pk=self.late_report.pk).update(
+            title="=HYPERLINK(\"http://evil.test\",\"click\")"
+        )
+        self.client.force_authenticate(user=self.admin_user)
+        response = self.client.get(reverse("admin_analytics_export"))
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        text = response.content.decode("utf-8")
+        self.assertIn("'=HYPERLINK(", text)
+        self.assertNotIn("\n=HYPERLINK(", text)
+
+    def test_authority_analytics_is_organization_scoped(self):
+        hidden_assigned = Report.objects.create(
+            reference="CT-2026-0105",
+            title="Hidden assigned report",
+            description="Hidden by moderation.",
+            category=self.category,
+            status="Submitted",
+            priority="Normal",
+            state="Lagos State",
+            lga="Ikeja",
+            location="Ikeja GRA",
+            reporter=self.resident_user,
+            assigned_agency=self.org_a,
+            is_hidden=True,
+        )
+        self.assertTrue(hidden_assigned.is_hidden)
+        self.client.force_authenticate(user=self.auth_user)
+        response = self.client.get(reverse("authority_analytics"))
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        data = response.json()
+        self.assertEqual(data["scope"], "organization")
+        self.assertEqual(data["organization"]["code"], "ORGA")
+        self.assertEqual(data["totals"]["total"], 2)
+        self.assertEqual(data["totals"]["open"], 2)
+        self.assertEqual(data["hotspots"]["states"][0]["state"], "Lagos State")
+        self.assertEqual(
+            {row["slug"]: row["count"] for row in data["category_counts"]},
+            {"roads": 2},
+        )
+
+        export = self.client.get(reverse("authority_analytics_export"))
+        self.assertEqual(export.status_code, status.HTTP_200_OK)
+        self.assertIn("ORGA-reports-", export["Content-Disposition"])
+        text = export.content.decode("utf-8")
+        self.assertIn("CT-2026-0001", text)
+        self.assertIn("CT-2026-0101", text)
+        self.assertNotIn("CT-2026-0102", text)
+        self.assertNotIn("CT-2026-0103", text)
+        self.assertNotIn("CT-2026-0105", text)
+
+    def test_authority_analytics_requires_organization_and_role(self):
+        unassigned = User.objects.create_user(
+            email="unassigned-analytics@example.com", password="SecurePass123!"
+        )
+        unassigned.role = "authority"
+        unassigned.organization = None
+        unassigned.save()
+        self.client.force_authenticate(user=unassigned)
+        for name in ("authority_analytics", "authority_analytics_export"):
+            response = self.client.get(reverse(name))
+            self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+
+        self.client.force_authenticate(user=self.admin_user)
+        self.assertEqual(
+            self.client.get(reverse("authority_analytics")).status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+
+
+class ProductionHardeningPhase8Tests(TestCase):
+    """Phase 8: uptime probes, request ids, structured logs, throttles,
+    email failure handling, production checks, media opt-in and deployment
+    settings (S3 storage, Redis cache, Sentry, PostgreSQL, JSON logging)."""
+
+    def setUp(self):
+        cache.clear()
+        self.addCleanup(cache.clear)
+        self.client = APIClient()
+
+    # --- Health / readiness probes -------------------------------------
+
+    def test_health_liveness_returns_ok_without_database(self):
+        with mock.patch("core.views._database_ready") as ready:
+            response = self.client.get(reverse("health"))
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.json()["status"], "ok")
+        ready.assert_not_called()
+
+    def test_health_ready_returns_ok_when_database_responds(self):
+        response = self.client.get(reverse("health_ready"))
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        payload = response.json()
+        self.assertEqual(payload["status"], "ok")
+        self.assertEqual(payload["checks"]["database"], "ok")
+
+    def test_health_ready_returns_503_without_leaking_error(self):
+        with mock.patch("core.views._database_ready", return_value=False):
+            response = self.client.get(reverse("health_ready"))
+        self.assertEqual(response.status_code, status.HTTP_503_SERVICE_UNAVAILABLE)
+        payload = response.json()
+        self.assertEqual(payload["status"], "error")
+        self.assertEqual(payload["checks"]["database"], "error")
+        self.assertNotIn("Traceback", response.content.decode("utf-8"))
+
+    # --- Request correlation id middleware -----------------------------
+
+    def test_generated_request_id_is_returned_on_response(self):
+        response = self.client.get(reverse("health"))
+        request_id = response["X-Request-ID"]
+        self.assertRegex(request_id, r"^[0-9a-f]{32}$")
+
+    def test_safe_client_request_id_is_preserved(self):
+        supplied = "client-req_123.abc"
+        response = self.client.get(reverse("health"), HTTP_X_REQUEST_ID=supplied)
+        self.assertEqual(response["X-Request-ID"], supplied)
+
+    def test_unsafe_client_request_id_is_replaced(self):
+        supplied = "bad id with spaces\r\nX-Injected: 1"
+        response = self.client.get(reverse("health"), HTTP_X_REQUEST_ID=supplied)
+        request_id = response["X-Request-ID"]
+        self.assertRegex(request_id, r"^[0-9a-f]{32}$")
+        self.assertNotEqual(request_id, supplied)
+
+    def test_request_completion_is_logged_with_correlation_id(self):
+        with self.assertLogs("civictrace.requests", level="INFO") as captured:
+            response = self.client.get(reverse("health"))
+        request_id = response["X-Request-ID"]
+        records = [
+            record
+            for record in captured.records
+            if record.getMessage() == "request_completed"
+        ]
+        self.assertTrue(records, captured.output)
+        completion = records[-1]
+        self.assertEqual(completion.request_id, request_id)
+        self.assertEqual(completion.method, "GET")
+        self.assertEqual(completion.path, "/api/v1/health/")
+        self.assertEqual(completion.status_code, 200)
+        self.assertIn("duration_ms", completion.__dict__)
+
+    # --- Structured JSON logging ---------------------------------------
+
+    def test_json_formatter_emits_structured_fields(self):
+        import json
+        import logging
+        import sys
+
+        from config.log_formatters import JsonFormatter
+
+        record = logging.LogRecord(
+            "civictrace.requests",
+            logging.INFO,
+            __file__,
+            1,
+            "request_completed",
+            (),
+            None,
+        )
+        record.request_id = "abc123"
+        record.method = "GET"
+        record.path = "/api/v1/health/"
+        record.status_code = 200
+        record.duration_ms = 1.5
+        try:
+            raise ValueError("boom")
+        except ValueError:
+            record.exc_info = sys.exc_info()
+
+        formatter = JsonFormatter()
+        payload = json.loads(formatter.format(record))
+        self.assertEqual(payload["level"], "INFO")
+        self.assertEqual(payload["logger"], "civictrace.requests")
+        self.assertEqual(payload["message"], "request_completed")
+        self.assertEqual(payload["request_id"], "abc123")
+        self.assertEqual(payload["method"], "GET")
+        self.assertEqual(payload["path"], "/api/v1/health/")
+        self.assertEqual(payload["status_code"], 200)
+        self.assertEqual(payload["duration_ms"], 1.5)
+        self.assertIn("ValueError: boom", payload["exception"])
+        self.assertIn("timestamp", payload)
+
+    def test_logging_configuration_has_json_and_console_formatters(self):
+        self.assertEqual(
+            settings.LOGGING["formatters"]["json"]["()"],
+            "config.log_formatters.JsonFormatter",
+        )
+        self.assertIn("request_id", settings.LOGGING["filters"])
+        self.assertEqual(
+            settings.LOGGING["handlers"]["console"]["filters"], ["request_id"]
+        )
+
+    # --- Rate limits / abuse handling ----------------------------------
+
+    def _report_payload(self, index=0):
+        return {
+            "title": f"Pothole report {index}",
+            "description": "A deep pothole near the junction.",
+            "category": "roads",
+            "state": "Lagos State",
+            "lga": "Ikeja",
+            "location": "Main Street near junction",
+            "latitude": 6.5954,
+            "longitude": 3.3532,
+        }
+
+    def test_report_creation_throttled_after_ten_per_hour(self):
+        from core.views import ReportCreateRateThrottle
+
+        self.assertEqual(ReportCreateRateThrottle.rate, "10/hour")
+        resident = User.objects.create_user(
+            email="throttled-resident@example.com",
+            password="SecurePass123!",
+        )
+        Category.objects.create(
+            name="Roads and potholes",
+            slug="roads",
+            description="Potholes.",
+            sla_hours=48,
+            is_active=True,
+        )
+        self.client.force_authenticate(user=resident)
+        url = reverse("report_list_create")
+        for index in range(10):
+            response = self.client.post(
+                url, self._report_payload(index), format="json"
+            )
+            self.assertEqual(
+                response.status_code,
+                status.HTTP_201_CREATED,
+                f"request {index + 1} failed: {response.content!r}",
+            )
+
+        blocked = self.client.post(url, self._report_payload(10), format="json")
+        self.assertEqual(
+            blocked.status_code, status.HTTP_429_TOO_MANY_REQUESTS
+        )
+
+        # Public listing GETs are never throttled by report creation limit.
+        listing = self.client.get(url)
+        self.assertEqual(listing.status_code, status.HTTP_200_OK)
+
+        # A different resident has an independent bucket.
+        other = User.objects.create_user(
+            email="other-resident@example.com",
+            password="SecurePass123!",
+        )
+        self.client.force_authenticate(user=other)
+        allowed = self.client.post(url, self._report_payload(11), format="json")
+        self.assertEqual(allowed.status_code, status.HTTP_201_CREATED)
+
+    def test_photo_upload_throttled_and_get_listing_not_throttled(self):
+        from core.views import MediaUploadRateThrottle
+
+        self.assertEqual(MediaUploadRateThrottle.rate, "60/hour")
+        resident = User.objects.create_user(
+            email="upload-resident@example.com",
+            password="SecurePass123!",
+        )
+        category = Category.objects.create(
+            name="Roads and potholes",
+            slug="roads",
+            description="Potholes.",
+            sla_hours=48,
+            is_active=True,
+        )
+        report = Report.objects.create(
+            reference="CT-2026-9001",
+            title="Upload throttle report",
+            description="Test description.",
+            category=category,
+            status="Submitted",
+            priority="Normal",
+            state="Lagos State",
+            lga="Ikeja",
+            location="Test location",
+            reporter=resident,
+        )
+        self.client.force_authenticate(user=resident)
+        url = reverse("report_photos_list_create", args=[report.id])
+        for _ in range(60):
+            # Invalid payloads still count toward the upload throttle.
+            response = self.client.post(url, {}, format="multipart")
+            self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        blocked = self.client.post(url, {}, format="multipart")
+        self.assertEqual(
+            blocked.status_code, status.HTTP_429_TOO_MANY_REQUESTS
+        )
+        listing = self.client.get(url)
+        self.assertEqual(listing.status_code, status.HTTP_200_OK)
+
+    def test_support_and_flag_throttles_are_configured(self):
+        from core.views import (
+            CommentCreateRateThrottle,
+            FlagRateThrottle,
+            SupportRateThrottle,
+        )
+
+        self.assertEqual(SupportRateThrottle.rate, "20/min")
+        self.assertEqual(FlagRateThrottle.rate, "5/min")
+        self.assertEqual(CommentCreateRateThrottle.rate, "5/min")
+
+    # --- Transactional email failure handling --------------------------
+
+    def test_password_reset_email_failure_is_logged_not_raised(self):
+        User.objects.create_user(
+            email="reset-target@example.com",
+            password="SecurePass123!",
+        )
+        with mock.patch(
+            "core.views.send_mail", side_effect=RuntimeError("smtp unavailable")
+        ) as mocked_send:
+            with self.assertLogs("civictrace.core", level="ERROR") as captured:
+                response = self.client.post(
+                    reverse("password_reset_request"),
+                    {"email": "reset-target@example.com"},
+                    format="json",
+                )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertIn("If an account", response.json()["detail"])
+        self.assertTrue(mocked_send.called)
+        self.assertFalse(mocked_send.call_args.kwargs["fail_silently"])
+        self.assertTrue(
+            any("transactional_email_failed" in line for line in captured.output),
+            captured.output,
+        )
+
+    # --- Production hardening system checks ----------------------------
+
+    def test_hardening_checks_warn_on_development_defaults(self):
+        from core.checks import production_hardening_checks
+
+        with override_settings(
+            IS_PRODUCTION=True,
+            EMAIL_BACKEND="django.core.mail.backends.console.EmailBackend",
+            SERVE_MEDIA_FILES=False,
+            AWS_STORAGE_BUCKET_NAME="",
+            SECRET_KEY="short-secret",
+            SECURE_SSL_REDIRECT=False,
+            REDIS_URL="",
+        ):
+            ids = {issue.id for issue in production_hardening_checks(None)}
+        self.assertTrue(
+            {"core.W001", "core.W002", "core.W003", "core.I001", "core.I002"}
+            <= ids,
+            ids,
+        )
+
+    def test_hardening_checks_clean_when_configured(self):
+        from core.checks import production_hardening_checks
+
+        with override_settings(
+            IS_PRODUCTION=True,
+            EMAIL_BACKEND="django.core.mail.backends.smtp.EmailBackend",
+            SERVE_MEDIA_FILES=False,
+            AWS_STORAGE_BUCKET_NAME="civictrace-media",
+            SECRET_KEY="x" * 64,
+            SECURE_SSL_REDIRECT=True,
+            REDIS_URL="redis://cache.internal:6379/1",
+        ):
+            self.assertEqual(production_hardening_checks(None), [])
+
+    def test_hardening_checks_skip_outside_production(self):
+        from core.checks import production_hardening_checks
+
+        with override_settings(
+            IS_PRODUCTION=False,
+            EMAIL_BACKEND="django.core.mail.backends.console.EmailBackend",
+            AWS_STORAGE_BUCKET_NAME="",
+            SERVE_MEDIA_FILES=False,
+            SECRET_KEY="dev",
+            REDIS_URL="",
+        ):
+            self.assertEqual(production_hardening_checks(None), [])
+
+    # --- Media storage / serving opt-in --------------------------------
+
+    def test_default_storage_is_filesystem_in_development(self):
+        self.assertEqual(
+            settings.STORAGES["default"]["BACKEND"],
+            "django.core.files.storage.FileSystemStorage",
+        )
+
+    def test_serve_media_files_opt_in_serves_uploaded_media(self):
+        import config.urls as project_urls
+
+        self.addCleanup(clear_url_caches)
+        media_root = tempfile.mkdtemp(prefix="civictrace_serve_media_")
+        self.addCleanup(shutil.rmtree, media_root, ignore_errors=True)
+        os.makedirs(os.path.join(media_root, "report_photos"))
+        probe_path = os.path.join(media_root, "report_photos", "probe.txt")
+        with open(probe_path, "w", encoding="utf-8") as handle:
+            handle.write("media-ok")
+
+        try:
+            with override_settings(
+                DEBUG=False,
+                SERVE_MEDIA_FILES=True,
+                MEDIA_ROOT=media_root,
+            ):
+                reload(project_urls)
+                clear_url_caches()
+                response = self.client.get("/media/report_photos/probe.txt")
+                self.assertEqual(response.status_code, status.HTTP_200_OK)
+                if response.streaming:
+                    content = b"".join(response.streaming_content)
+                else:
+                    content = response.content
+                self.assertEqual(content, b"media-ok")
+        finally:
+            # Rebuild URLconf under normal settings so no route leaks.
+            reload(project_urls)
+            clear_url_caches()
+
+        with self.assertRaises(Resolver404):
+            resolve("/media/report_photos/probe.txt")
+
+    # --- Production settings validation (subprocess import) ------------
+
+    def test_production_settings_wire_s3_redis_sentry_postgres_and_json_logs(self):
+        import json
+        import subprocess
+        import sys
+
+        env = os.environ.copy()
+        env.update(
+            {
+                "DJANGO_SETTINGS_MODULE": "config.settings",
+                "DJANGO_ENV": "production",
+                "DEBUG": "False",
+                "SECRET_KEY": "s" * 64,
+                "ALLOWED_HOSTS": "api.civictrace.example",
+                "DATABASE_URL": (
+                    "postgres://civic:secret@db.internal:5432/civictrace"
+                    "?sslmode=require"
+                ),
+                "REDIS_URL": "redis://cache.internal:6379/1",
+                "AWS_STORAGE_BUCKET_NAME": "civictrace-media",
+                "AWS_S3_REGION_NAME": "eu-west-1",
+                "AWS_S3_ENDPOINT_URL": "https://r2.example.test",
+                "AWS_S3_CUSTOM_DOMAIN": "cdn.civictrace.example",
+                "AWS_LOCATION": "uploads",
+                "AWS_ACCESS_KEY_ID": "test-access-key",
+                "AWS_SECRET_ACCESS_KEY": "test-secret-key",
+                "AWS_QUERYSTRING_AUTH": "False",
+                "EMAIL_BACKEND": "django.core.mail.backends.smtp.EmailBackend",
+                "EMAIL_HOST": "smtp.example.test",
+                "EMAIL_TIMEOUT": "15",
+                "SENTRY_DSN": "https://public@o0.ingest.sentry.io/0",
+                "SENTRY_TRACES_SAMPLE_RATE": "0.25",
+                "LOG_LEVEL": "INFO",
+                "APP_VERSION": "8.0.0-test",
+            }
+        )
+        probe = (
+            "import json;"
+            "from django.conf import settings;"
+            "from django.core.files.storage import storages;"
+            "storage = storages['default'];"
+            "print(json.dumps({"
+            "'is_production': settings.IS_PRODUCTION,"
+            "'debug': settings.DEBUG,"
+            "'storage_class': type(storage).__name__,"
+            "'storage_bucket': storage.bucket_name,"
+            "'storage_location': storage.location,"
+            "'storage_custom_domain': storage.custom_domain,"
+            "'storage_backend': settings.STORAGES['default']['BACKEND'],"
+            "'storage_options': settings.STORAGES['default']['OPTIONS'],"
+            "'cache_backend': settings.CACHES['default']['BACKEND'],"
+            "'cache_location': settings.CACHES['default']['LOCATION'],"
+            "'log_formatter': settings.LOGGING['handlers']['console']['formatter'],"
+            "'sentry_dsn': settings.SENTRY_DSN,"
+            "'email_timeout': settings.EMAIL_TIMEOUT,"
+            "'db_engine': settings.DATABASES['default']['ENGINE'],"
+            "'db_conn_max_age': settings.DATABASES['default']['CONN_MAX_AGE'],"
+            "'db_options': settings.DATABASES['default'].get('OPTIONS', {}),"
+            "'version': settings.APP_VERSION,"
+            "}))"
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", probe],
+            cwd=str(settings.BASE_DIR),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(
+            result.returncode,
+            0,
+            f"settings import failed: {result.stderr}",
+        )
+        payload = json.loads(result.stdout.strip().splitlines()[-1])
+        self.assertTrue(payload["is_production"])
+        self.assertFalse(payload["debug"])
+        self.assertEqual(
+            payload["storage_backend"], "storages.backends.s3.S3Storage"
+        )
+        self.assertEqual(payload["storage_class"], "S3Storage")
+        self.assertEqual(payload["storage_bucket"], "civictrace-media")
+        self.assertEqual(payload["storage_location"], "uploads")
+        self.assertEqual(payload["storage_custom_domain"], "cdn.civictrace.example")
+        options = payload["storage_options"]
+        self.assertEqual(options["bucket_name"], "civictrace-media")
+        self.assertEqual(options["region_name"], "eu-west-1")
+        self.assertEqual(options["endpoint_url"], "https://r2.example.test")
+        self.assertEqual(options["custom_domain"], "cdn.civictrace.example")
+        self.assertEqual(options["location"], "uploads")
+        self.assertFalse(options["querystring_auth"])
+        self.assertEqual(
+            options["access_key"], "test-access-key"
+        )
+        self.assertEqual(options["secret_key"], "test-secret-key")
+        self.assertEqual(
+            payload["cache_backend"],
+            "django.core.cache.backends.redis.RedisCache",
+        )
+        self.assertEqual(payload["cache_location"], "redis://cache.internal:6379/1")
+        self.assertEqual(payload["log_formatter"], "json")
+        self.assertEqual(
+            payload["sentry_dsn"], "https://public@o0.ingest.sentry.io/0"
+        )
+        self.assertEqual(payload["email_timeout"], 15)
+        self.assertEqual(
+            payload["db_engine"], "django.db.backends.postgresql"
+        )
+        self.assertEqual(payload["db_conn_max_age"], 600)
+        self.assertEqual(payload["db_options"], {"sslmode": "require"})
+        self.assertEqual(payload["version"], "8.0.0-test")

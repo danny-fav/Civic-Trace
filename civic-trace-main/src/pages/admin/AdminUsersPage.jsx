@@ -10,7 +10,7 @@ import { ConfirmDialog } from '../../components/ConfirmDialog.jsx';
 import { DashboardLayout } from '../../components/DashboardLayout.jsx';
 import { EmptyState, ErrorBanner } from '../../components/StateFeedback.jsx';
 import { useAppState } from '../../context/AppStateContext.jsx';
-import { adminUsersApi } from '../../services/civicService.js';
+import { adminUsersApi, onboardingApi } from '../../services/civicService.js';
 import { USER_ROLES } from '../../utils/civicConstants.js';
 
 export function AdminUsersPage() {
@@ -42,7 +42,29 @@ export function AdminUsersPage() {
   const [expandedUserId, setExpandedUserId] = useState(null);
   const [auditHistory, setAuditHistory] = useState({});
 
+  const [organizations, setOrganizations] = useState([]);
+  const [assigningUserId, setAssigningUserId] = useState(null);
+
   const requestSeq = useRef(0);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!accessToken) {
+      setOrganizations([]);
+      return undefined;
+    }
+    onboardingApi
+      .approvedOrganizations()
+      .then((data) => {
+        if (!cancelled) setOrganizations(Array.isArray(data) ? data : []);
+      })
+      .catch(() => {
+        if (!cancelled) setOrganizations([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [accessToken]);
 
   const fetchUsers = useCallback(async () => {
     if (!accessToken) {
@@ -265,6 +287,50 @@ export function AdminUsersPage() {
     setProfileEditData((prev) => ({ ...prev, [field]: value }));
   }, []);
 
+  const handleOrganizationChange = useCallback(async (user, rawValue) => {
+    if (!accessToken) return;
+    setUserActionError(null);
+    setAssigningUserId(user.id);
+    try {
+      const updated = await adminUsersApi.assignOrganization(
+        user.id,
+        rawValue === '' ? null : Number(rawValue),
+        accessToken
+      );
+      setUsersPage((prev) => ({
+        ...prev,
+        results: prev.results.map((u) =>
+          u.id === user.id ? { ...u, ...updated } : u
+        ),
+      }));
+      setAuditHistory((prev) => {
+        if (!prev[user.id]) return prev;
+        const next = { ...prev };
+        delete next[user.id];
+        return next;
+      });
+    } catch (err) {
+      let message;
+      if (err.status === 400) {
+        message =
+          err.data?.detail ||
+          err.data?.organization?.[0] ||
+          'Organization assignment failed. Only authority staff can be assigned to approved organizations.';
+      } else if (err.status === 403) {
+        message = 'Platform administrator role required.';
+      } else if (err.status === 404) {
+        message = 'This account no longer exists.';
+      } else if (err.status === 401) {
+        message = 'Your session has expired. Please sign in again.';
+      } else {
+        message = err.message || 'Organization assignment failed. Please try again.';
+      }
+      setUserActionError(message);
+    } finally {
+      setAssigningUserId(null);
+    }
+  }, [accessToken]);
+
   const toggleHistory = useCallback(async (userId) => {
     if (expandedUserId === userId) {
       setExpandedUserId(null);
@@ -420,6 +486,7 @@ export function AdminUsersPage() {
                 <tr>
                   <th className="px-5 py-3">User</th>
                   <th className="px-5 py-3">Jurisdiction</th>
+                  <th className="px-5 py-3">Organization</th>
                   <th className="px-5 py-3">Role</th>
                   <th className="px-5 py-3">Status</th>
                   <th className="px-5 py-3">Actions</th>
@@ -491,6 +558,28 @@ export function AdminUsersPage() {
                       </td>
                       <td className="px-5 py-4 text-xs text-[#263746] dark:text-[#A6B4BF]">
                         {user.lga}, {user.state}
+                      </td>
+                      <td className="px-5 py-4">
+                        {user.role === USER_ROLES.AUTHORITY ? (
+                          <select
+                            value={user.organization_id ?? ''}
+                            onChange={(e) => handleOrganizationChange(user, e.target.value)}
+                            disabled={assigningUserId === user.id}
+                            aria-label={`Assign organization for ${user.name}`}
+                            className="px-2 py-1 rounded text-xs border border-[#CBD5E1] dark:border-[#30414D] bg-white dark:bg-[#101820] text-[#102A43] dark:text-[#F2F6F8] max-w-[180px] disabled:opacity-50 disabled:cursor-not-allowed"
+                          >
+                            <option value="">Not assigned</option>
+                            {organizations.map((org) => (
+                              <option key={org.id} value={org.id}>
+                                {org.name}
+                              </option>
+                            ))}
+                          </select>
+                        ) : (
+                          <span className="text-xs text-[#64748B] dark:text-[#A6B4BF]">
+                            {user.organization_name || 'Not applicable'}
+                          </span>
+                        )}
                       </td>
                       <td className="px-5 py-4">
                         {pendingUserId === user.id && confirmAction === 'role' ? (
@@ -579,7 +668,7 @@ export function AdminUsersPage() {
                     </tr>
                     {expandedUserId === user.id && (
                       <tr>
-                        <td colSpan="5" className="px-5 py-3 border-t border-[#E2E8F0] dark:border-[#30414D] bg-[#F5F7F8] dark:bg-[#0A141D]">
+                        <td colSpan="6" className="px-5 py-3 border-t border-[#E2E8F0] dark:border-[#30414D] bg-[#F5F7F8] dark:bg-[#0A141D]">
                           <div className="space-y-2">
                             <p className="text-xs font-semibold text-[#64748B] dark:text-[#94A3B8] uppercase tracking-wider">
                               Audit history
@@ -590,7 +679,7 @@ export function AdminUsersPage() {
                               </p>
                             ) : auditHistory[user.id].length === 0 ? (
                               <p className="text-xs text-[#64748B] dark:text-[#A6B4BF]">
-                                No role or account-status changes recorded.
+                                No role, organization, or account-status changes recorded.
                               </p>
                             ) : (
                               <ul className="space-y-1">
@@ -602,7 +691,11 @@ export function AdminUsersPage() {
                                     <span className="text-[#102A43] dark:text-[#F2F6F8]">
                                       {entry.type === 'role'
                                         ? `Role changed: ${entry.previous_role} → ${entry.new_role}`
-                                        : `Account ${entry.new_is_active ? 'activated' : 'suspended'}`}
+                                        : entry.type === 'organization'
+                                          ? `Organization changed: ${
+                                              entry.previous_organization_name || 'None'
+                                            } → ${entry.new_organization_name || 'None'}`
+                                          : `Account ${entry.new_is_active ? 'activated' : 'suspended'}`}
                                     </span>
                                     <span className="text-[10px] text-[#64748B] dark:text-[#94A3B8]">
                                       by {entry.actor_label}{entry.reason ? ` — ${entry.reason}` : ''}
@@ -653,9 +746,26 @@ export function AdminUsersPage() {
                   <span className="text-xs text-[#263746] dark:text-[#A6B4BF]">
                     {user.role}
                   </span>
-                  <p className="text-xs text-[#64748B] dark:text-[#A6B4BF]">
-                    {user.organization_name || 'No organization'}
-                  </p>
+                  {user.role === USER_ROLES.AUTHORITY ? (
+                    <select
+                      value={user.organization_id ?? ''}
+                      onChange={(e) => handleOrganizationChange(user, e.target.value)}
+                      disabled={assigningUserId === user.id}
+                      aria-label={`Assign organization for ${user.name}`}
+                      className="px-2 py-1 rounded text-xs border border-[#CBD5E1] dark:border-[#30414D] bg-white dark:bg-[#101820] text-[#102A43] dark:text-[#F2F6F8] max-w-[55%] disabled:opacity-50 disabled:cursor-not-allowed"
+                    >
+                      <option value="">Not assigned</option>
+                      {organizations.map((org) => (
+                        <option key={org.id} value={org.id}>
+                          {org.name}
+                        </option>
+                      ))}
+                    </select>
+                  ) : (
+                    <p className="text-xs text-[#64748B] dark:text-[#A6B4BF]">
+                      {user.organization_name || 'No organization'}
+                    </p>
+                  )}
                 </div>
                 <div className="flex items-center gap-2">
                   <button

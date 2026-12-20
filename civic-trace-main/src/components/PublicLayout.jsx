@@ -4,6 +4,7 @@ import { ChevronDown, LogOut, Menu, Moon, Sun, UserRound, X } from 'lucide-react
 import { useTheme } from '../context/ThemeContext.jsx';
 import { useAppState } from '../context/AppStateContext.jsx';
 import { USER_ROLES } from '../utils/civicConstants.js';
+import { OfflineBanner } from './OfflineBanner.jsx';
 
 export function PublicLayout({ children }) {
   const { theme, toggleTheme } = useTheme();
@@ -65,6 +66,12 @@ export function PublicLayout({ children }) {
 
   return (
     <div className="min-h-screen flex flex-col bg-[#F5F7F8] dark:bg-[#101820] text-[#102A43] dark:text-[#F2F6F8]">
+      <a
+        href="#main-content"
+        className="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:z-[60] focus:px-4 focus:py-2 focus:rounded focus:bg-[#168C83] focus:text-white dark:focus:bg-[#35B8A9] dark:focus:text-[#101820] focus:text-sm focus:font-semibold focus:shadow-lg"
+      >
+        Skip to main content
+      </a>
       <header className="sticky top-0 z-40 h-16 bg-white dark:bg-[#192630] border-b border-[#E2E8F0] dark:border-[#30414D]">
         <div className="max-w-7xl mx-auto h-full px-4 sm:px-6 lg:px-8 flex items-center justify-between gap-8">
           {/* Zone 1: Brand Wordmark */}
@@ -261,7 +268,11 @@ export function PublicLayout({ children }) {
         )}
       </header>
 
-      <main className="flex-1">{children}</main>
+      <OfflineBanner />
+
+      <main id="main-content" tabIndex={-1} className="flex-1 focus:outline-none">
+        {children}
+      </main>
 
       <footer className="bg-white dark:bg-[#192630] border-t border-[#E2E8F0] dark:border-[#30414D] py-10 mt-12">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
@@ -353,8 +364,8 @@ export function PublicLayout({ children }) {
           </div>
 
           <div className="pt-6 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs text-[#64748B] dark:text-[#A6B4BF]">
-            <p>© {new Date().getFullYear()} CivicTrace Nigeria. Public accountability prototype.</p>
-            <p>Demonstration data displayed for civic workflow evaluation.</p>
+            <p>© {new Date().getFullYear()} CivicTrace Nigeria. Public accountability platform.</p>
+            <p>Built for transparent community accountability across Nigeria.</p>
           </div>
         </div>
       </footer>

@@ -14,7 +14,6 @@ export function LoginPage() {
   const [showPassword, setShowPassword] = useState(false);
   const [rememberMe, setRememberMe] = useState(true);
   const [errors, setErrors] = useState({});
-  const [forgotNotice, setForgotNotice] = useState(false);
   const [submitting, setSubmitting] = useState(false);
 
   const handleSubmit = async (e) => {
@@ -142,21 +141,13 @@ export function LoginPage() {
               />
               <span>Remember session</span>
             </label>
-            <button
-              type="button"
-              onClick={() => setForgotNotice(true)}
-              disabled={submitting}
+            <Link
+              to="/forgot-password"
               className="text-[#168C83] dark:text-[#35B8A9] font-medium hover:underline"
             >
               Forgot password?
-            </button>
+            </Link>
           </div>
-
-          {forgotNotice && (
-            <div className="p-3 rounded bg-[#F5F7F8] dark:bg-[#101820] border border-[#E2E8F0] dark:border-[#30414D] text-xs text-[#263746] dark:text-[#A6B4BF]">
-              Password recovery emails will be handled by the Django backend in production.
-            </div>
-          )}
 
           <button
             type="submit"
