@@ -78,10 +78,11 @@ export function CivicAssistant() {
   }, [role]);
 
   // Scroll the conversation to the newest message whenever it changes.
+  // On the first open with only the welcome message, keep the top visible.
   useEffect(() => {
     if (!isOpen) return;
     const container = messagesRef.current;
-    if (container) {
+    if (container && messages.length > 1) {
       container.scrollTop = container.scrollHeight;
     }
   }, [messages, isOpen]);
@@ -266,7 +267,7 @@ export function CivicAssistant() {
 
         <div className="shrink-0 border-t border-[#E2E8F0] dark:border-[#30414D] bg-white dark:bg-[#192630] px-3 pt-2.5">
           <div
-            className="flex gap-1.5 overflow-x-auto pb-1"
+            className="flex gap-1.5 overflow-x-auto pb-1 [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden"
             role="group"
             aria-label="Suggested questions"
           >
@@ -298,7 +299,7 @@ export function CivicAssistant() {
             onKeyDown={handleInputKeyDown}
             rows={1}
             maxLength={500}
-            placeholder="Ask about reports, statuses, or your account..."
+            placeholder="Ask a question about CivicTrace..."
             className="flex-1 min-w-0 resize-none max-h-24 rounded-xl border border-[#CBD5E1] dark:border-[#30414D] bg-[#F5F7F8] dark:bg-[#101820] px-3 py-2 text-sm text-[#102A43] dark:text-[#F2F6F8] placeholder:text-[#64748B] dark:placeholder:text-[#A6B4BF] focus:border-[#168C83] dark:focus:border-[#35B8A9]"
           />
           <button
