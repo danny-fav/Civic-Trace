@@ -15,6 +15,7 @@ import { LoginPage } from './pages/public/LoginPage.jsx';
 import { RegisterPage } from './pages/public/RegisterPage.jsx';
 import { ForgotPasswordPage } from './pages/public/ForgotPasswordPage.jsx';
 import { ResetPasswordPage } from './pages/public/ResetPasswordPage.jsx';
+import { AccountProfilePage } from './pages/public/AccountProfilePage.jsx';
 
 import { ResidentDashboardPage } from './pages/resident/ResidentDashboardPage.jsx';
 import { ResidentReportEditPage } from './pages/resident/ResidentReportEditPage.jsx';
