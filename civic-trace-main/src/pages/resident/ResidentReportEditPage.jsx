@@ -6,8 +6,8 @@ import { StatusBadge } from '../../components/StatusBadge.jsx';
 import { EmptyState } from '../../components/StateFeedback.jsx';
 import { LocationPickerMap } from '../../components/LocationPickerMap.jsx';
 import { useAppState } from '../../context/AppStateContext.jsx';
-import { reportsApi } from '../../services/civicService.js';
-import { ISSUE_CATEGORIES, NIGERIAN_STATES } from '../../utils/civicConstants.js';
+import { categoriesApi, reportsApi } from '../../services/civicService.js';
+import { NIGERIAN_STATES } from '../../utils/civicConstants.js';
 import { validateCoordinateInput } from '../../utils/mapLogic.js';
 
 export function ResidentReportEditPage() {
@@ -25,6 +25,9 @@ export function ResidentReportEditPage() {
   const [photos, setPhotos] = useState([]);
   const [photoError, setPhotoError] = useState(null);
   const [photoBusy, setPhotoBusy] = useState(false);
+  const [categories, setCategories] = useState([]);
+  const [categoriesLoading, setCategoriesLoading] = useState(true);
+  const [categoriesError, setCategoriesError] = useState(null);
 
   // Form state, prepopulated from backend data.
   const [title, setTitle] = useState('');
@@ -38,7 +41,7 @@ export function ResidentReportEditPage() {
 
   const selectedStateObj =
     NIGERIAN_STATES.find((s) => s.name === stateName) || NIGERIAN_STATES[0];
-  const category = ISSUE_CATEGORIES.find((c) => c.id === categorySlug);
+  const category = categories.find((c) => c.id === categorySlug);
 
   const fetchReport = useCallback(async () => {
     if (!Number.isInteger(reportId) || reportId < 1 || !accessToken) {
@@ -80,6 +83,38 @@ export function ResidentReportEditPage() {
   useEffect(() => {
     fetchReport();
   }, [fetchReport]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const fetchCategories = async () => {
+      setCategoriesLoading(true);
+      setCategoriesError(null);
+      try {
+        const data = await categoriesApi.list(accessToken);
+        if (!cancelled) {
+          setCategories(
+            (Array.isArray(data) ? data : []).map((item) => ({
+              id: item.slug,
+              label: item.name,
+            }))
+          );
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setCategoriesError(
+            err.message || 'Unable to load live report categories.'
+          );
+        }
+      } finally {
+        if (!cancelled) setCategoriesLoading(false);
+      }
+    };
+    if (accessToken) fetchCategories();
+    else setCategoriesLoading(false);
+    return () => {
+      cancelled = true;
+    };
+  }, [accessToken]);
 
   const editable = report?.status === 'Submitted';
 
@@ -195,16 +230,19 @@ export function ResidentReportEditPage() {
 
     setSaving(true);
     try {
-      await reportsApi.update(reportId, {
+      const updates = {
         title: title.trim(),
         description: description.trim(),
-        category: categorySlug,
         state: stateName,
         lga,
         location: location.trim(),
         latitude: resolvedCoordinates ? resolvedCoordinates.lat : null,
         longitude: resolvedCoordinates ? resolvedCoordinates.lng : null,
-      }, accessToken);
+      };
+      if (categorySlug !== report.categorySlug) {
+        updates.category = categorySlug;
+      }
+      await reportsApi.update(reportId, updates, accessToken);
       setSaved(true);
     } catch (err) {
       if (err?.status === 403) {
@@ -451,12 +489,28 @@ export function ResidentReportEditPage() {
                     className="w-full px-3 py-2.5 rounded border border-[#CBD5E1] dark:border-[#30414D] bg-[#F5F7F8] dark:bg-[#101820] text-sm text-[#102A43] dark:text-[#F2F6F8]"
                   >
                     <option value="">Select a category</option>
-                    {ISSUE_CATEGORIES.map((cat) => (
+                    {!categoriesLoading &&
+                      categorySlug &&
+                      !categories.some((cat) => cat.id === categorySlug) && (
+                        <option value={categorySlug}>
+                          {report.category || categorySlug}
+                        </option>
+                      )}
+                    {categories.map((cat) => (
                       <option key={cat.id} value={cat.id}>
                         {cat.label}
                       </option>
                     ))}
                   </select>
+                  {categoriesLoading ? (
+                    <p className="text-xs text-[#64748B] dark:text-[#A6B4BF]">
+                      Loading categories…
+                    </p>
+                  ) : categoriesError ? (
+                    <p className="text-xs text-red-700 dark:text-red-300">
+                      {categoriesError}
+                    </p>
+                  ) : null}
                 </div>
 
                 <div className="space-y-1.5">

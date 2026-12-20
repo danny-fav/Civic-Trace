@@ -32,6 +32,7 @@ export function AdminOrganizationsPage() {
 
   const [expandedOrgId, setExpandedOrgId] = useState(null);
   const [editingOrgId, setEditingOrgId] = useState(null);
+  const [orgSaveId, setOrgSaveId] = useState(null);
   const [editData, setEditData] = useState({});
 
   const [confirmOpen, setConfirmOpen] = useState(false);
@@ -160,9 +161,10 @@ export function AdminOrganizationsPage() {
     fetchClaims();
   }, [fetchClaims]);
 
-  const handleEditStart = useCallback((org) => {
+  const handleEditStart = useCallback(async (org) => {
     setOrgActionError(null);
     setOrgSuccess(null);
+    setExpandedOrgId(org.id);
     setEditingOrgId(org.id);
     setEditData({
       name: org.name,
@@ -172,7 +174,21 @@ export function AdminOrganizationsPage() {
       headquarters: org.headquarters,
       sectors: org.sectors,
     });
-  }, []);
+    if (!orgDetails[org.id]) {
+      setDetailLoadingId(org.id);
+      setDetailError(null);
+      try {
+        const data = await organizationsApi.getDetail(org.id, accessToken);
+        setOrgDetails((prev) => ({ ...prev, [org.id]: data }));
+      } catch (err) {
+        setDetailError(
+          err.message || 'Unable to load organization details and authority staff.'
+        );
+      } finally {
+        setDetailLoadingId(null);
+      }
+    }
+  }, [accessToken, orgDetails]);
 
   const handleEditChange = useCallback((field, value) => {
     setEditData((prev) => ({ ...prev, [field]: value }));
@@ -189,7 +205,7 @@ export function AdminOrganizationsPage() {
     if (editData.headquarters !== undefined) fields.headquarters = editData.headquarters;
     if (editData.sectors !== undefined) fields.sectors = editData.sectors;
 
-    setEditingOrgId(null);
+    setOrgSaveId(orgId);
 
     try {
       const updated = await organizationsApi.updateDetail(orgId, fields, accessToken);
@@ -207,8 +223,6 @@ export function AdminOrganizationsPage() {
       setOrgSuccess('Organization details updated successfully.');
       setExpandedOrgId(orgId);
     } catch (err) {
-      setEditingOrgId(orgId);
-
       let message;
       if (err.status === 400) {
         message = err.data?.detail || err.data?.non_field_errors?.[0] || 'Update failed. Please try again.';
@@ -223,6 +237,8 @@ export function AdminOrganizationsPage() {
       }
 
       setOrgActionError(message);
+    } finally {
+      setOrgSaveId(null);
     }
   }, [accessToken, editData]);
 
@@ -727,20 +743,23 @@ export function AdminOrganizationsPage() {
                     {org.approval_status !== 'pending' && (
                       <button
                         type="button"
-                        disabled={editingOrgId === org.id}
-                        onClick={() => handleEditStart(org)}
-                        aria-label={`Edit ${org.name} details`}
-                        className={`px-3.5 py-2 rounded text-xs font-semibold border transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${
+                        onClick={() =>
+                          editingOrgId === org.id
+                            ? handleEditCancel()
+                            : handleEditStart(org)
+                        }
+                        aria-label={
+                          editingOrgId === org.id
+                            ? `Close edit form for ${org.name}`
+                            : `Edit ${org.name} details`
+                        }
+                        className={`px-3.5 py-2 rounded text-xs font-semibold border transition-colors ${
                           editingOrgId === org.id
                             ? 'border-[#CBD5E1] dark:border-[#30414D] text-[#64748B] dark:text-[#A6B4BF] bg-[#F5F7F8] dark:bg-[#101820]'
                             : 'border-[#168C83] text-[#168C83] hover:bg-[#168C83]/10 dark:hover:bg-[#168C83]/20'
                         }`}
                       >
-                        {editingOrgId === org.id ? (
-                          <Loader2 className="w-3 h-3 animate-spin" />
-                        ) : (
-                          'Edit'
-                        )}
+                        {editingOrgId === org.id ? 'Cancel edit' : 'Edit'}
                       </button>
                     )}
                   </div>
@@ -905,12 +924,12 @@ export function AdminOrganizationsPage() {
                         <div className="mt-4 flex items-center gap-2">
                           <button
                             type="button"
-                            disabled={editingOrgId !== org.id}
+                            disabled={orgSaveId === org.id}
                             onClick={() => handleEditSave(org.id)}
                             aria-label="Save organization changes"
                             className="px-4 py-2 rounded bg-[#168C83] hover:bg-[#12716A] dark:bg-[#35B8A9] dark:text-[#101820] text-white text-xs font-semibold disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
                           >
-                            {editingOrgId !== org.id ? (
+                            {orgSaveId === org.id ? (
                               <Loader2 className="w-3 h-3 animate-spin" />
                             ) : (
                               'Save changes'

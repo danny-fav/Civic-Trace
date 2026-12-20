@@ -356,7 +356,10 @@ export function AdminUsersPage() {
       } else if (err.status === 401) {
         message = 'Your session has expired. Please sign in again.';
       } else {
-        message = err.message || 'Organization assignment failed. Please try again.';
+        message =
+          err.data?.detail ||
+          err.message ||
+          'Organization assignment failed. Please try again.';
       }
       setUserActionError(message);
     } finally {

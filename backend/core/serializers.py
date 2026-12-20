@@ -419,6 +419,8 @@ class ReportListSerializer(serializers.ModelSerializer):
     )
     supporters_count = serializers.SerializerMethodField()
     supported_by_me = serializers.SerializerMethodField()
+    photos = serializers.SerializerMethodField()
+    resolution_photos = serializers.SerializerMethodField()
 
     class Meta:
         model = Report
@@ -443,6 +445,8 @@ class ReportListSerializer(serializers.ModelSerializer):
             "is_hidden",
             "supporters_count",
             "supported_by_me",
+            "photos",
+            "resolution_photos",
             "created_at",
             "updated_at",
         )
@@ -459,6 +463,16 @@ class ReportListSerializer(serializers.ModelSerializer):
         if request is None or not (request.user and request.user.is_authenticated):
             return False
         return ReportSupport.objects.filter(report=obj, user=request.user).exists()
+
+    def get_photos(self, obj):
+        photos = obj.photos.all()
+        return ReportPhotoSerializer(photos, many=True, context=self.context).data
+
+    def get_resolution_photos(self, obj):
+        photos = obj.resolution_photos.all()
+        return ReportResolutionPhotoSerializer(
+            photos, many=True, context=self.context
+        ).data
 
 
 class ReportDetailSerializer(serializers.ModelSerializer):
@@ -687,7 +701,7 @@ class ReportEditSerializer(ReportCoordinateValidationMixin, serializers.ModelSer
 
     category = serializers.SlugRelatedField(
         slug_field="slug",
-        queryset=Category.objects.filter(is_active=True),
+        queryset=Category.objects.all(),
         required=False,
     )
 
@@ -703,6 +717,19 @@ class ReportEditSerializer(ReportCoordinateValidationMixin, serializers.ModelSer
             "latitude",
             "longitude",
         )
+
+    def validate_category(self, category):
+        if (
+            hasattr(self, "instance")
+            and self.instance is not None
+            and category.pk == self.instance.category_id
+        ):
+            return category
+        if not category.is_active:
+            raise serializers.ValidationError(
+                "Please choose an active category."
+            )
+        return category
 
     def validate(self, attrs):
         # Check for protected fields in the raw input

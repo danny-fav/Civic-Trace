@@ -1166,6 +1166,9 @@ def _report_list(request):
     if page < 1:
         page = 1
 
+    queryset = queryset.select_related(
+        "category", "assigned_agency"
+    ).prefetch_related("photos", "resolution_photos", "supports")
     total = queryset.count()
     start = (page - 1) * page_size
     end = start + page_size
@@ -1572,6 +1575,10 @@ def _paginated_envelope(queryset, request, serializer_class=ReportListSerializer
     if page < 1:
         page = 1
 
+    if getattr(queryset, "model", None) is Report:
+        queryset = queryset.select_related(
+            "category", "assigned_agency"
+        ).prefetch_related("photos", "resolution_photos", "supports")
     total = queryset.count()
     start = (page - 1) * page_size
     end = start + page_size
@@ -2904,6 +2911,15 @@ def admin_user_organization_update(request, user_id):
         return Response(
             {"detail": str(exc)},
             status=status.HTTP_400_BAD_REQUEST,
+        )
+    except Exception:
+        logger.exception(
+            "admin_user_organization_assignment_failed",
+            extra={"target_user_id": target.id, "organization_id": org_id},
+        )
+        return Response(
+            {"detail": "Unable to assign the organization. Please try again."},
+            status=status.HTTP_500_INTERNAL_SERVER_ERROR,
         )
 
     target.refresh_from_db()

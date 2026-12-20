@@ -96,8 +96,19 @@ test('mapReportFromApi transforms all backend fields correctly', () => {
   assert.equal(mapped.supporters, 284);
   assert.equal(mapped.supportedByMe, false);
   assert.equal(mapped.reporterDisplay, 'Resident');
-  assert.equal(mapped.photos, undefined);
-  assert.equal(mapped.resolutionEvidence, undefined);
+  assert.deepEqual(mapped.photos, []);
+  assert.deepEqual(mapped.resolutionEvidence, []);
+});
+
+test('mapReportFromApi maps list photos and resolution evidence', () => {
+  const report = {
+    ...sampleApiReport,
+    photos: [{ id: 12, image_url: 'https://cdn.test/report.jpg', caption: 'Issue', uploaded_at: '2025-01-15T10:30:00Z' }],
+    resolution_photos: [{ id: 13, image_url: 'https://cdn.test/resolved.jpg', caption: 'Fixed', uploaded_at: '2025-01-16T10:30:00Z' }],
+  };
+  const mapped = mapReportFromApi(report);
+  assert.equal(mapped.photos[0].url, 'https://cdn.test/report.jpg');
+  assert.equal(mapped.resolutionEvidence[0].url, 'https://cdn.test/resolved.jpg');
 });
 
 test('mapReportFromApi handles null coordinates', () => {

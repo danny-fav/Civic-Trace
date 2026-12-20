@@ -35,6 +35,12 @@ function mapCoordinates(latitude, longitude) {
 }
 
 export function mapReportFromApi(apiReport) {
+  const photos = Array.isArray(apiReport.photos)
+    ? apiReport.photos.map(mapPhotoFromApi)
+    : [];
+  const resolutionEvidence = Array.isArray(apiReport.resolution_photos)
+    ? apiReport.resolution_photos.map(mapPhotoFromApi)
+    : [];
   return {
     id: apiReport.id,
     reference: apiReport.reference,
@@ -57,8 +63,8 @@ export function mapReportFromApi(apiReport) {
     assignedAgencyId: apiReport.assigned_agency_id ?? null,
     assignedAgencyName: apiReport.assigned_agency_name ?? null,
     isHidden: Boolean(apiReport.is_hidden),
-    photos: undefined,
-    resolutionEvidence: undefined,
+    photos,
+    resolutionEvidence,
   };
 }
 

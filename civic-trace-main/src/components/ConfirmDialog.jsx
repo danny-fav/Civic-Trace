@@ -15,11 +15,11 @@ export function ConfirmDialog({
   useEffect(() => {
     if (!open) return undefined;
     const handleKey = (e) => {
-      if (e.key === 'Escape') onCancel();
+      if (e.key === 'Escape' && !busy) onCancel();
     };
     window.addEventListener('keydown', handleKey);
     return () => window.removeEventListener('keydown', handleKey);
-  }, [open, onCancel]);
+  }, [open, onCancel, busy]);
 
   if (!open) return null;
 
@@ -52,6 +52,7 @@ export function ConfirmDialog({
           <button
             type="button"
             onClick={onCancel}
+            disabled={busy}
             aria-label="Close confirmation dialog"
             className="p-1.5 rounded text-[#64748B] dark:text-[#A6B4BF] hover:bg-[#F5F7F8] dark:hover:bg-[#101820]"
           >
