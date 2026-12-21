@@ -68,6 +68,7 @@ from core.models import (
     TRIAGE_DECISION_OVERRIDDEN,
     User,
     UserOrganizationHistory,
+    UserRoleHistory,
     assign_user_organization,
     change_user_role,
     create_notification,
@@ -2901,12 +2902,44 @@ def admin_user_organization_update(request, user_id):
 
     try:
         with transaction.atomic():
-            target = assign_user_organization(
-                target,
-                organization,
-                changed_by=request.user,
-                reason="Administrator assignment",
-            )
+            target = User.objects.select_for_update().select_related("organization").get(pk=target.pk)
+            if organization is not None:
+                if target.role != User.ROLE_AUTHORITY:
+                    raise ValueError(
+                        "Only authority staff can be assigned to an organization."
+                    )
+                if organization.approval_status != "approved":
+                    raise ValueError(
+                        "Organization must be approved before staff can be assigned."
+                    )
+            previous = target.organization
+            previous_id = previous.id if previous else None
+            new_id = organization.id if organization else None
+
+            if (previous_id or None) == (new_id or None):
+                target.refresh_from_db()
+            else:
+                target.organization = organization
+                target.save(update_fields=["organization", "updated_at"])
+
+                try:
+                    previous_name = previous.name if previous else ""
+                    new_name = organization.name if organization else ""
+                    with transaction.atomic():
+                        UserOrganizationHistory.objects.create(
+                            user=target,
+                            previous_organization=previous,
+                            new_organization=organization,
+                            previous_organization_name=previous_name,
+                            new_organization_name=new_name,
+                            changed_by=request.user,
+                            reason="Administrator assignment",
+                        )
+                except Exception:
+                    logger.exception(
+                        "admin_user_organization_audit_failed",
+                        extra={"target_user_id": target.id, "organization_id": org_id},
+                    )
     except ValueError as exc:
         return Response(
             {"detail": str(exc)},
@@ -3333,26 +3366,60 @@ def admin_organization_claim_decision(request, claim_id):
                         "User is already assigned to another organization."
                     )
                 if target.role == User.ROLE_RESIDENT:
+                    previous_role = target.role
+                    target.role = User.ROLE_AUTHORITY
+                    target.organization = org
+                    target.save(update_fields=["role", "organization", "updated_at"])
                     try:
-                        target = change_user_role(
-                            target,
-                            new_role=User.ROLE_AUTHORITY,
-                            changed_by=request.user,
-                            reason="Organization claim approved",
-                        )
+                        with transaction.atomic():
+                            UserRoleHistory.objects.create(
+                                user=target,
+                                previous_role=previous_role,
+                                new_role=User.ROLE_AUTHORITY,
+                                changed_by=request.user,
+                                reason="Organization claim approved",
+                            )
                     except Exception:
                         logger.exception(
                             "claim_role_change_audit_failed",
                             extra={"target_user_id": target.id, "claim_id": claim.id},
                         )
-                        target.role = User.ROLE_AUTHORITY
-                        target.save(update_fields=["role", "updated_at"])
-                assign_user_organization(
-                    target,
-                    org,
-                    changed_by=request.user,
-                    reason="Organization claim approved",
-                )
+                    try:
+                        with transaction.atomic():
+                            UserOrganizationHistory.objects.create(
+                                user=target,
+                                previous_organization=None,
+                                new_organization=org,
+                                previous_organization_name="",
+                                new_organization_name=org.name,
+                                changed_by=request.user,
+                                reason="Organization claim approved",
+                            )
+                    except Exception:
+                        logger.exception(
+                            "claim_organization_audit_failed",
+                            extra={"target_user_id": target.id, "claim_id": claim.id},
+                        )
+                else:
+                    previous = target.organization
+                    target.organization = org
+                    target.save(update_fields=["organization", "updated_at"])
+                    try:
+                        with transaction.atomic():
+                            UserOrganizationHistory.objects.create(
+                                user=target,
+                                previous_organization=previous,
+                                new_organization=org,
+                                previous_organization_name=previous.name if previous else "",
+                                new_organization_name=org.name,
+                                changed_by=request.user,
+                                reason="Organization claim approved",
+                            )
+                    except Exception:
+                        logger.exception(
+                            "claim_organization_audit_failed",
+                            extra={"target_user_id": target.id, "claim_id": claim.id},
+                        )
 
             claim.status = new_status
             claim.reviewed_by = request.user
