@@ -343,9 +343,9 @@ export function AdminOrganizationsPage() {
           status === 'approved' ? 'approved' : 'rejected'
         } successfully.`
       );
-      fetchClaims();
+      await fetchClaims();
       if (status === 'approved') {
-        fetchOrgs();
+        await fetchOrgs();
       }
     } catch (err) {
       let message;
@@ -358,7 +358,10 @@ export function AdminOrganizationsPage() {
       } else if (err.status === 401) {
         message = 'Your session has expired. Please sign in again.';
       } else {
-        message = 'Claim decision failed. Please try again.';
+        message =
+          err.data?.detail ||
+          err.message ||
+          'Claim decision failed. Please try again.';
       }
       setClaimActionError(message);
     } finally {

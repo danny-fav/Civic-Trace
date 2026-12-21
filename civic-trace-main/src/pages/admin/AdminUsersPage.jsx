@@ -10,7 +10,11 @@ import { ConfirmDialog } from '../../components/ConfirmDialog.jsx';
 import { DashboardLayout } from '../../components/DashboardLayout.jsx';
 import { EmptyState, ErrorBanner } from '../../components/StateFeedback.jsx';
 import { useAppState } from '../../context/AppStateContext.jsx';
-import { accountAppealsApi, adminUsersApi, onboardingApi } from '../../services/civicService.js';
+import {
+  accountAppealsApi,
+  adminUsersApi,
+  organizationsApi,
+} from '../../services/civicService.js';
 import {
   userDisplayName,
   userJurisdictionLabel,
@@ -61,10 +65,18 @@ export function AdminUsersPage() {
       setOrganizations([]);
       return undefined;
     }
-    onboardingApi
-      .approvedOrganizations()
+    organizationsApi
+      .list({ approval_status: 'approved', page_size: 100 }, accessToken)
       .then((data) => {
-        if (!cancelled) setOrganizations(Array.isArray(data) ? data : []);
+        if (!cancelled) {
+          setOrganizations(
+            Array.isArray(data?.results)
+              ? data.results
+              : Array.isArray(data)
+                ? data
+                : []
+          );
+        }
       })
       .catch(() => {
         if (!cancelled) setOrganizations([]);

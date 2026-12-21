@@ -3363,6 +3363,20 @@ def admin_organization_claim_decision(request, claim_id):
             {"detail": str(exc)},
             status=status.HTTP_400_BAD_REQUEST,
         )
+    except Exception:
+        logger.exception(
+            "admin_organization_claim_decision_failed",
+            extra={"claim_id": claim_id, "new_status": new_status},
+        )
+        return Response(
+            {
+                "detail": (
+                    "Unable to complete the claim decision. "
+                    "Please try again."
+                )
+            },
+            status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        )
 
     claim.refresh_from_db()
     claim = (
