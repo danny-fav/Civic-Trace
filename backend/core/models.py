@@ -671,15 +671,25 @@ def assign_user_organization(user, organization, changed_by=None, reason=""):
         target.organization = organization
         target.save(update_fields=["organization", "updated_at"])
 
-        UserOrganizationHistory.objects.create(
-            user=target,
-            previous_organization=previous,
-            new_organization=organization,
-            previous_organization_name=previous_name,
-            new_organization_name=new_name,
-            changed_by=changed_by,
-            reason=reason or "",
-        )
+        try:
+            with transaction.atomic():
+                UserOrganizationHistory.objects.create(
+                    user=target,
+                    previous_organization=previous,
+                    new_organization=organization,
+                    previous_organization_name=previous_name,
+                    new_organization_name=new_name,
+                    changed_by=changed_by,
+                    reason=reason or "",
+                )
+        except Exception:
+            # Assignment is the primary operation. A missing or temporarily
+            # unavailable audit table must not prevent a valid assignment.
+            import logging
+            logging.getLogger("civictrace.core").exception(
+                "organization_assignment_audit_failed",
+                extra={"target_user_id": target.id, "organization_id": new_id},
+            )
     return target
 
 

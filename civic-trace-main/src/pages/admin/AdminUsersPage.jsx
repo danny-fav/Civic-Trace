@@ -40,8 +40,6 @@ export function AdminUsersPage() {
   const [statusFilter, setStatusFilter] = useState('');
 
   const [pendingUserId, setPendingUserId] = useState(null);
-  const [profileEditUserId, setProfileEditUserId] = useState(null);
-  const [profileEditData, setProfileEditData] = useState({});
   const [userActionError, setUserActionError] = useState(null);
 
   const [confirmOpen, setConfirmOpen] = useState(false);
@@ -264,72 +262,6 @@ export function AdminUsersPage() {
     setConfirmOpen(false);
     setConfirmTarget(null);
     setConfirmAction(null);
-  }, []);
-
-  const handleProfileEdit = useCallback((user) => {
-    setUserActionError(null);
-    setProfileEditUserId(user.id);
-    setProfileEditData({
-      name: user.name ?? '',
-      state: user.state ?? '',
-      lga: user.lga ?? '',
-    });
-  }, []);
-
-  const handleProfileSave = useCallback(async (user) => {
-    const fields = {};
-    if (profileEditData.name !== undefined) fields.name = profileEditData.name;
-    if (profileEditData.state !== undefined) fields.state = profileEditData.state;
-    if (profileEditData.lga !== undefined) fields.lga = profileEditData.lga;
-
-    setUserActionError(null);
-    setPendingUserId(user.id);
-
-    try {
-      const updated = await adminUsersApi.updateUserProfile(
-        user.id,
-        fields,
-        accessToken
-      );
-
-      setUsersPage((prev) => ({
-        ...prev,
-        results: prev.results.map((u) =>
-          u.id === user.id ? { ...u, ...updated } : u
-        ),
-      }));
-
-      setProfileEditUserId(null);
-      setProfileEditData({});
-    } catch (err) {
-      setPendingUserId(null);
-
-      let message;
-      if (err.status === 400) {
-        message = err.data?.detail || 'Profile update failed. Please try again.';
-      } else if (err.status === 403) {
-        message = 'Platform administrator role required.';
-      } else if (err.status === 404) {
-        message = 'This account no longer exists.';
-      } else if (err.status === 401) {
-        message = 'Your session has expired. Please sign in again.';
-      } else {
-        message = err.message || 'Profile update failed. Please try again.';
-      }
-
-      setUserActionError(message);
-    } finally {
-      setPendingUserId(null);
-    }
-  }, [accessToken, profileEditData]);
-
-  const handleProfileCancel = useCallback(() => {
-    setProfileEditUserId(null);
-    setProfileEditData({});
-  }, []);
-
-  const handleProfileChange = useCallback((field, value) => {
-    setProfileEditData((prev) => ({ ...prev, [field]: value }));
   }, []);
 
   const handleOrganizationChange = useCallback(async (user, rawValue) => {

@@ -3333,12 +3333,20 @@ def admin_organization_claim_decision(request, claim_id):
                         "User is already assigned to another organization."
                     )
                 if target.role == User.ROLE_RESIDENT:
-                    change_user_role(
-                        target,
-                        new_role=User.ROLE_AUTHORITY,
-                        changed_by=request.user,
-                        reason="Organization claim approved",
-                    )
+                    try:
+                        target = change_user_role(
+                            target,
+                            new_role=User.ROLE_AUTHORITY,
+                            changed_by=request.user,
+                            reason="Organization claim approved",
+                        )
+                    except Exception:
+                        logger.exception(
+                            "claim_role_change_audit_failed",
+                            extra={"target_user_id": target.id, "claim_id": claim.id},
+                        )
+                        target.role = User.ROLE_AUTHORITY
+                        target.save(update_fields=["role", "updated_at"])
                 assign_user_organization(
                     target,
                     org,
